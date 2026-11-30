@@ -195,6 +195,7 @@ class RunExperimentTool(BaseTool):
         return {
             "experiment_id": experiment.experiment_id,
             "status": experiment.status.value,
+            "parameters": parameters or {},
             "seed": seed,
             "steps_run": steps,
             "grid_size": [grid_rows, grid_cols],

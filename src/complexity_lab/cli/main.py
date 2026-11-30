@@ -25,11 +25,28 @@ app = typer.Typer(
 console = Console()
 
 
+def _load_dotenv() -> None:
+    """Load simple KEY=VALUE settings from the project .env file."""
+    env_path = Path(".env")
+    if not env_path.is_file():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip('"\''))
+
+
+_load_dotenv()
+
+
 def _create_provider() -> ExternalAPIProvider:
-    api_key = os.environ.get("OPENAI_API_KEY")
-    if not api_key:
-        raise typer.BadParameter("Set the OPENAI_API_KEY environment variable to use the agent.")
-    return ExternalAPIProvider(api_key=api_key)
+    return ExternalAPIProvider(
+        api_key=os.environ.get("LLM_API_KEY", "dummy-api-key"),
+        base_url=os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1"),
+        model=os.environ.get("LLM_MODEL", "gpt-4o"),
+    )
 
 
 @app.command()
@@ -42,7 +59,7 @@ def info() -> None:
             "[dim]Version 2 — Autonomous Scientific AI Agent[/dim]\n\n"
             "Engines: [bold cyan]Cellular Automaton (Conway, HighLife, Life-like)[/bold cyan]\n"
             "Analysis: [bold cyan]Spatial Entropy, Density, Periodicity, Activity[/bold cyan]\n"
-            "Agent: [bold cyan]Hypothesis-Driven Deterministic Tool Orchestrator[/bold cyan]",
+            "Agent: [bold cyan]Hypothesis-Driven Tool Orchestrator[/bold cyan]",
             title="System Info",
             border_style="green",
         )

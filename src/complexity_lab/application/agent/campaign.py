@@ -2,11 +2,16 @@
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from complexity_lab.application.agent.models import Hypothesis, ScientificReport
+from complexity_lab.application.agent.models import (
+    ExperimentFinding,
+    Hypothesis,
+    RoundReflection,
+    ScientificReport,
+)
 from complexity_lab.application.agent.orchestrator import ScientificAgent
 from complexity_lab.application.agent.providers import LLMProvider
 from complexity_lab.application.agent.tools import ToolRegistry
@@ -18,10 +23,8 @@ class CampaignRound(BaseModel):
     round_number: int
     hypothesis: Hypothesis
     report: ScientificReport
-    reflection: str = Field(
-        ...,
-        description="Reflective analysis of findings and hypothesis evolution",
-    )
+    reflection: RoundReflection
+    summary: dict[str, Any] = Field(default_factory=dict)
 
 
 class ResearchCampaignReport(BaseModel):
@@ -32,6 +35,8 @@ class ResearchCampaignReport(BaseModel):
     rounds: list[CampaignRound]
     meta_synthesis: str = Field(..., description="Integrated cross-round theoretical analysis")
     final_conclusion: str
+    verdict: Literal["SUPPORTED", "REFUTED", "INCONCLUSIVE"]
+    confidence_notes: str
     visual_artifacts: list[str] = Field(default_factory=list)
 
     def to_markdown(self) -> str:
@@ -46,7 +51,10 @@ class ResearchCampaignReport(BaseModel):
             "## Executive Meta-Synthesis & Scientific Conclusions",
             self.meta_synthesis,
             "",
+            f"> **Verdict:** {self.verdict}",
             f"> **Final Conclusion:** {self.final_conclusion}",
+            "",
+            f"**Confidence Notes:** {self.confidence_notes}",
             "",
             "---",
             "",
@@ -77,7 +85,7 @@ class ResearchCampaignReport(BaseModel):
                 f"**Round Outcome:** {rnd.report.conclusion}",
                 "",
                 "**Scientific Reflection & Hypothesis Refinement:**",
-                f"{rnd.reflection}",
+                f"{rnd.reflection.reflection}",
                 "",
             ])
 
@@ -125,6 +133,7 @@ class AutonomousResearchCampaign:
                 observer_callback=self.observer,
             )
         self.agent = agent
+        self.provider = provider or agent.provider
 
     def execute_campaign(
         self,
@@ -153,44 +162,23 @@ class AutonomousResearchCampaign:
                 output_path=round_report_path,
             )
 
-            # Generate visual figure artifact for the round
-            try:
-                plot_tool = self.tool_registry.get("plot_dynamics")
-                plot_file = art_dir / f"round_{round_idx}_dynamics.png"
-                plot_res = plot_tool.execute(
-                    rule="B3/S23" if "b36" not in current_subgoal.lower() else "B36/S23",
-                    density=0.25,
-                    output_path=str(plot_file),
-                )
-                if plot_res.get("status") == "COMPLETED":
-                    visual_artifacts.append(str(plot_file))
-                    report.artifacts.append(str(plot_file))
-            except Exception:
-                pass
+            summary = self._summarize_findings(report.experiments_executed)
+            reflection = self.provider.reflect_round(
+                goal=campaign_goal,
+                round_number=round_idx,
+                hypothesis=report.hypothesis,
+                findings=report.experiments_executed,
+                summary=summary,
+            )
 
-            # Formulate scientific reflection and hypothesis refinement
-            if round_idx < max_rounds:
-                m_dens = report.experiments_executed[0].key_metrics.get("mean_density", 0.0)
-                reflection = (
-                    f"Round {round_idx} confirmed key macroscopic observables: "
-                    f"Density stabilized at {m_dens:.4f}. "
-                    "However, perturbation sensitivity (damage spreading) and dynamical regime "
-                    "remain uncharacterized. Round 2 pivots to testing perturbation growth."
-                )
-                current_subgoal = (
-                    f"{campaign_goal} - Perturbation sensitivity and dynamical regime verification"
-                )
-            else:
-                reflection = (
-                    f"Round {round_idx} concluded successfully. Cross-verification confirms "
-                    "consistent macroscopic convergence across both treatment and baseline."
-                )
+            self._render_round_plot(report, art_dir, round_idx, visual_artifacts)
 
             campaign_round = CampaignRound(
                 round_number=round_idx,
                 hypothesis=report.hypothesis,
                 report=report,
                 reflection=reflection,
+                summary=summary,
             )
             rounds.append(campaign_round)
             self.observer(
@@ -198,24 +186,32 @@ class AutonomousResearchCampaign:
                 {"round": round_idx, "campaign_round": campaign_round},
             )
 
-        meta_synthesis = (
-            f"Across {len(rounds)} systematic research rounds, the autonomous agent "
-            f"investigated: '{campaign_goal}'. Initial exploration established baseline "
-            "macroscopic density and spatial entropy profiles. Follow-up refinement validated "
-            "dynamical stability against perturbation dissipation. The empirical data across all "
-            "simulation runs confirms reproducible phase behavior."
-        )
-        final_conclusion = (
-            "Multi-round empirical investigation SUPPORTED the primary complex systems hypothesis "
-            "with verified dynamical stability."
+            if reflection.early_stop:
+                break
+            if reflection.next_subgoal and round_idx < max_rounds:
+                current_subgoal = reflection.next_subgoal
+
+        conclusion = self.provider.synthesize_campaign(
+            goal=campaign_goal,
+            round_summaries=[
+                {
+                    "round_number": rnd.round_number,
+                    "hypothesis": rnd.hypothesis.model_dump(),
+                    "summary": rnd.summary,
+                    "reflection": rnd.reflection.model_dump(),
+                }
+                for rnd in rounds
+            ],
         )
 
         campaign_report = ResearchCampaignReport(
             campaign_goal=campaign_goal,
             total_rounds=len(rounds),
             rounds=rounds,
-            meta_synthesis=meta_synthesis,
-            final_conclusion=final_conclusion,
+            meta_synthesis=conclusion.meta_synthesis,
+            final_conclusion=conclusion.final_conclusion,
+            verdict=conclusion.verdict,
+            confidence_notes=conclusion.confidence_notes,
             visual_artifacts=visual_artifacts,
         )
 
@@ -227,3 +223,69 @@ class AutonomousResearchCampaign:
 
         self.observer("campaign_completed", {"report": campaign_report})
         return campaign_report
+
+    @staticmethod
+    def _summarize_findings(findings: list[ExperimentFinding]) -> dict[str, Any]:
+        numeric_metrics: dict[str, list[float]] = {}
+        periodic_count = 0
+        extinct_count = 0
+        seeds: set[Any] = set()
+        for finding in findings:
+            for key, value in finding.key_metrics.items():
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    numeric_metrics.setdefault(key, []).append(float(value))
+            if finding.key_metrics.get("is_periodic") is True:
+                periodic_count += 1
+            if finding.key_metrics.get("is_extinct") is True:
+                extinct_count += 1
+            if "seed" in finding.parameters:
+                seeds.add(finding.parameters["seed"])
+
+        averages = {
+            key: round(sum(values) / len(values), 6)
+            for key, values in numeric_metrics.items()
+            if values
+        }
+        spreads = {
+            key: round(max(values) - min(values), 6)
+            for key, values in numeric_metrics.items()
+            if len(values) > 1
+        }
+        return {
+            "finding_count": len(findings),
+            "averages": averages,
+            "spreads": spreads,
+            "periodic_findings": periodic_count,
+            "extinct_findings": extinct_count,
+            "distinct_seeds": sorted(seeds, key=str),
+            "experiment_ids": [finding.experiment_id for finding in findings],
+        }
+
+    def _render_round_plot(
+        self,
+        report: ScientificReport,
+        art_dir: Path,
+        round_number: int,
+        visual_artifacts: list[str],
+    ) -> None:
+        if not report.experiments_executed:
+            return
+        finding = report.experiments_executed[0]
+        params = finding.parameters
+        plot_tool = self.tool_registry.get("plot_dynamics")
+        plot_file = art_dir / f"round_{round_number}_dynamics.png"
+        plot_res = plot_tool.execute(
+            rule=str(params.get("rule", "B3/S23")),
+            density=float(params.get("init_density", 0.25)),
+            seed=int(params.get("seed", 42)),
+            steps=max(10, int(params.get("steps", 60))),
+            grid_rows=max(8, int(params.get("grid_rows", 32))),
+            grid_cols=max(8, int(params.get("grid_cols", 32))),
+            boundary=str(params.get("boundary", "periodic")),
+            output_path=str(plot_file),
+        )
+        if plot_res.get("status") == "COMPLETED":
+            visual_artifacts.append(str(plot_file))
+            report.artifacts.append(str(plot_file))
+        else:
+            self.observer("campaign_plot_failed", {"round": round_number, "result": plot_res})

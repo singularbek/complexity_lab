@@ -8,13 +8,14 @@ Shows the complete workflow:
 5. Synthesizing evidence into a peer-review-style scientific report.
 """
 
+import os
 from pathlib import Path
 from typing import Any
 
 from rich.console import Console
 from rich.panel import Panel
 
-from complexity_lab.application.agent import ScientificAgent
+from complexity_lab.application.agent import ExternalAPIProvider, ScientificAgent
 
 console = Console()
 
@@ -54,7 +55,12 @@ def main() -> None:
             path = payload.get("path")
             console.print(f"\n[bold green]Report saved to:[/bold green] [cyan]{path}[/cyan]")
 
-    agent = ScientificAgent(observer_callback=on_event)
+    provider = ExternalAPIProvider(
+        api_key=os.environ.get("LLM_API_KEY", "dummy-api-key"),
+        base_url=os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1"),
+        model=os.environ.get("LLM_MODEL", "gpt-4o"),
+    )
+    agent = ScientificAgent(provider=provider, observer_callback=on_event)
     report = agent.investigate(research_goal=goal, output_path=output_report)
 
     console.print("\n" + "=" * 60)

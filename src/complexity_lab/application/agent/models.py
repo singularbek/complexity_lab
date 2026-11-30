@@ -1,6 +1,6 @@
 """Data models and schemas for the Scientific Agent."""
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -43,6 +43,50 @@ class ExperimentFinding(BaseModel):
     status: str
     key_metrics: dict[str, Any]
     interpretation: str
+    parameters: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Actual simulation parameters used for this finding",
+    )
+
+
+class ToolCall(BaseModel):
+    """A provider-requested invocation of a registered scientific tool."""
+
+    model_config = {"frozen": True}
+
+    tool_call_id: str
+    name: str
+    arguments: str | dict[str, Any]
+
+
+class ProviderStep(BaseModel):
+    """One assistant turn returned by an LLM provider."""
+
+    model_config = {"frozen": True}
+
+    content: str | None = None
+    tool_calls: list[ToolCall] = Field(default_factory=list)
+
+
+class RoundReflection(BaseModel):
+    """Data-grounded reflection used to decide whether a campaign should continue."""
+
+    model_config = {"frozen": True}
+
+    reflection: str = Field(..., min_length=1)
+    next_subgoal: str | None = None
+    early_stop: bool = False
+
+
+class CampaignConclusion(BaseModel):
+    """Validated, evidence-grounded conclusion for a research campaign."""
+
+    model_config = {"frozen": True}
+
+    meta_synthesis: str = Field(..., min_length=1)
+    verdict: Literal["SUPPORTED", "REFUTED", "INCONCLUSIVE"]
+    confidence_notes: str = Field(..., min_length=1)
+    final_conclusion: str = Field(..., min_length=1)
 
 
 class ScientificReport(BaseModel):

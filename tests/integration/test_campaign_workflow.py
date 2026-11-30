@@ -39,6 +39,10 @@ def test_autonomous_research_campaign_full_workflow(
     assert isinstance(campaign_report, ResearchCampaignReport)
     assert campaign_report.total_rounds == 2
     assert len(campaign_report.rounds) == 2
+    assert campaign_report.verdict == "SUPPORTED"
+    assert campaign_report.confidence_notes
+    assert campaign_report.rounds[0].summary["experiment_ids"]
+    assert campaign_report.rounds[0].reflection.next_subgoal
     assert journal_path.exists()
 
     journal_text = journal_path.read_text(encoding="utf-8")

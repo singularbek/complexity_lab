@@ -1,124 +1,195 @@
-"""Autonomous Scientific Agent orchestrating planning, execution, and synthesis."""
+"""Autonomous Scientific Agent orchestrating bounded tool calls and reporting."""
 
+import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from complexity_lab.application.agent.models import (
-    ExperimentFinding,
-    ExperimentPlan,
-    ScientificReport,
-)
+from pydantic import ValidationError
+
+from complexity_lab.application.agent.models import ScientificReport, ToolCall
+from complexity_lab.application.agent.prompts import SYSTEM_PROMPT, TOOL_LOOP_PROMPT
 from complexity_lab.application.agent.providers import LLMProvider
 from complexity_lab.application.agent.tools import ToolRegistry
 from complexity_lab.simulations.interfaces import SimulationRegistry
 
 
 class ScientificAgent:
-    """Agent that formulates hypotheses, executes simulations, and synthesizes findings."""
+    """Agent that reasons through registered deterministic tools before reporting."""
 
     def __init__(
         self,
         provider: LLMProvider,
         tool_registry: ToolRegistry | None = None,
         observer_callback: Callable[[str, Any], None] | None = None,
+        max_iterations: int = 8,
     ) -> None:
+        if max_iterations < 1:
+            raise ValueError("max_iterations must be at least 1")
         self.provider = provider
         self.tool_registry = tool_registry or ToolRegistry()
         self.observer = observer_callback or (lambda _event, _payload: None)
+        self.max_iterations = max_iterations
 
     def investigate(
         self,
         research_goal: str,
         output_path: Path | str | None = None,
     ) -> ScientificReport:
-        """Conduct an autonomous scientific investigation for a given research objective.
-
-        Workflow:
-            1. Discover available tools and simulation capabilities.
-            2. Formulate hypothesis and experiment plan via LLM provider.
-            3. Execute deterministic simulations using tool registry.
-            4. Synthesize real numerical metrics into a peer-review-style report.
-
-        Args:
-            research_goal: Natural language description of the research target.
-            output_path: Optional file path to persist the synthesized Markdown report.
-
-        Returns:
-            ScientificReport with hypothesis, empirical data, synthesis, and conclusion.
-        """
+        """Run a bounded provider/tool conversation and validate its final report."""
         self.observer("investigation_started", {"goal": research_goal})
-
-        # Phase 1: Environment Discovery
         available_sims = SimulationRegistry.list_simulations()
         tool_schemas = self.tool_registry.get_schemas()
         self.observer("environment_discovered", {"simulations": available_sims})
 
-        # Phase 2: Formulate Hypothesis & Design Controlled Experiments
-        plan: ExperimentPlan = self.provider.formulate_plan(
-            goal=research_goal,
-            available_simulations=available_sims,
-            tool_schemas=tool_schemas,
-        )
-        self.observer("plan_formulated", {"hypothesis": plan.hypothesis.statement, "plan": plan})
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": TOOL_LOOP_PROMPT.format(
+                    goal=research_goal,
+                    report_schema=ScientificReport.model_json_schema(),
+                ),
+            },
+        ]
+        last_validation_error = ""
+        tool_results_by_experiment_id: dict[str, dict[str, Any]] = {}
 
-        # Phase 3: Execute Deterministic Simulations via Tools
-        run_tool = self.tool_registry.get("run_experiment")
-        findings: list[ExperimentFinding] = []
+        for iteration in range(1, self.max_iterations + 1):
+            step = self.provider.step_with_tools(messages=messages, tools=tool_schemas)
+            assistant_message: dict[str, Any] = {
+                "role": "assistant",
+                "content": step.content,
+            }
+            if step.tool_calls:
+                assistant_message["tool_calls"] = [
+                    {
+                        "id": call.tool_call_id,
+                        "type": "function",
+                        "function": {
+                            "name": call.name,
+                            "arguments": self._arguments_as_json(call.arguments),
+                        },
+                    }
+                    for call in step.tool_calls
+                ]
+            messages.append(assistant_message)
 
-        for planned_exp in plan.planned_experiments:
-            self.observer("executing_experiment", {"name": planned_exp.experiment_name})
+            if step.tool_calls:
+                for call in step.tool_calls:
+                    if call.name == "run_experiment":
+                        self.observer("executing_experiment", {"name": call.name})
+                    self.observer(
+                        "tool_call_started",
+                        {"iteration": iteration, "tool_call": call},
+                    )
+                    result = self._execute_tool_call(call)
+                    experiment_id = result.get("experiment_id")
+                    if isinstance(experiment_id, str):
+                        tool_results_by_experiment_id[experiment_id] = result
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.tool_call_id,
+                            "content": json.dumps(result, default=str),
+                        }
+                    )
+                    self.observer(
+                        "tool_call_completed",
+                        {"iteration": iteration, "tool_call": call, "result": result},
+                    )
+                    if call.name == "run_experiment":
+                        self.observer("experiment_completed", {"result": result})
+                continue
 
-            tool_result = run_tool.execute(
-                simulation_type=planned_exp.simulation_type,
-                parameters=planned_exp.parameters,
-                seed=planned_exp.seed,
-                steps=planned_exp.steps,
-                grid_rows=planned_exp.grid_size[0],
-                grid_cols=planned_exp.grid_size[1],
+            if not step.content:
+                last_validation_error = "The provider returned neither report JSON nor tool calls."
+                messages.append({"role": "user", "content": last_validation_error})
+                continue
+
+            try:
+                report = ScientificReport.model_validate_json(step.content)
+            except ValidationError as error:
+                last_validation_error = str(error)
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "The final response failed ScientificReport validation. Return only "
+                            f"corrected JSON matching the schema. Error:\n{error}"
+                        ),
+                    }
+                )
+                continue
+
+            report = self._enrich_report(
+                report.model_copy(update={"research_goal": research_goal}),
+                tool_results_by_experiment_id,
             )
+            self.observer("plan_formulated", {"hypothesis": report.hypothesis.statement})
+            if output_path is not None:
+                dest = Path(output_path)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(report.to_markdown(), encoding="utf-8")
+                self.observer("report_saved", {"path": str(dest)})
+            self.observer("investigation_completed", {"report": report})
+            return report
 
-            status = tool_result.get("status", "FAILED")
-            observables = tool_result.get("observables", {})
-
-            interpretation = (
-                f"Completed in {tool_result.get('runtime_seconds', 0.0)}s. "
-                f"Final alive cells: {observables.get('final_alive', 0)}, "
-                f"Entropy: {observables.get('final_entropy', 0.0):.4f} bits, "
-                f"Periodic: {observables.get('is_periodic', False)}."
-            )
-
-            finding = ExperimentFinding(
-                experiment_name=planned_exp.experiment_name,
-                experiment_id=tool_result.get("experiment_id", "unknown"),
-                status=status,
-                key_metrics=observables,
-                interpretation=interpretation,
-            )
-            findings.append(finding)
-            self.observer("experiment_completed", {"finding": finding})
-
-        # Phase 4: Synthesize Numerical Evidence into Scientific Conclusion
-        synthesis, conclusion, next_steps = self.provider.synthesize(
-            goal=research_goal,
-            hypothesis=plan.hypothesis,
-            findings=findings,
+        raise ValueError(
+            f"Provider did not return a valid ScientificReport within {self.max_iterations} "
+            f"iterations: {last_validation_error}"
         )
 
-        report = ScientificReport(
-            research_goal=research_goal,
-            hypothesis=plan.hypothesis,
-            experiments_executed=findings,
-            synthesis=synthesis,
-            conclusion=conclusion,
-            suggested_next_steps=next_steps,
-        )
+    @staticmethod
+    def _enrich_report(
+        report: ScientificReport,
+        tool_results: dict[str, dict[str, Any]],
+    ) -> ScientificReport:
+        enriched_findings = []
+        for finding in report.experiments_executed:
+            result = tool_results.get(finding.experiment_id, {})
+            execution_parameters = {
+                "seed": result.get("seed"),
+                "steps": result.get("steps_run"),
+                "grid_size": result.get("grid_size"),
+            }
+            execution_parameters = {
+                key: value for key, value in execution_parameters.items() if value is not None
+            }
+            enriched_findings.append(
+                finding.model_copy(
+                    update={
+                        "parameters": {
+                            **finding.parameters,
+                            **execution_parameters,
+                        }
+                    }
+                )
+            )
+        return report.model_copy(update={"experiments_executed": enriched_findings})
 
-        if output_path is not None:
-            dest = Path(output_path)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(report.to_markdown(), encoding="utf-8")
-            self.observer("report_saved", {"path": str(dest)})
+    @staticmethod
+    def _arguments_as_json(arguments: str | dict[str, Any]) -> str:
+        if isinstance(arguments, str):
+            return arguments
+        return json.dumps(arguments)
 
-        self.observer("investigation_completed", {"report": report})
-        return report
+    def _execute_tool_call(self, call: ToolCall) -> dict[str, Any]:
+        try:
+            tool = self.tool_registry.get(call.name)
+            arguments = self._parse_arguments(call.arguments)
+            validated = tool.args_schema.model_validate(arguments)
+            return tool.execute(**validated.model_dump())
+        except (TypeError, ValueError, ValidationError, KeyError) as error:
+            return {"error": f"Tool call '{call.name}' could not be executed: {error}"}
+        except Exception as error:
+            return {"error": f"Tool call '{call.name}' failed: {error}"}
+
+    @staticmethod
+    def _parse_arguments(arguments: str | dict[str, Any]) -> dict[str, Any]:
+        if isinstance(arguments, dict):
+            return arguments
+        parsed = json.loads(arguments)
+        if not isinstance(parsed, dict):
+            raise ValueError("tool arguments must be a JSON object")
+        return parsed

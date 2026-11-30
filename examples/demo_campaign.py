@@ -7,13 +7,14 @@ Demonstrates:
 4. Publication-ready campaign journal synthesis.
 """
 
+import os
 from pathlib import Path
 from typing import Any
 
 from rich.console import Console
 from rich.panel import Panel
 
-from complexity_lab.application.agent import AutonomousResearchCampaign
+from complexity_lab.application.agent import AutonomousResearchCampaign, ExternalAPIProvider
 
 console = Console()
 
@@ -43,7 +44,7 @@ def main() -> None:
         elif event == "round_completed":
             r_num = payload.get("round")
             cr = payload.get("campaign_round")
-            refl = cr.reflection[:80] if cr else ""
+            refl = cr.reflection.reflection[:80] if cr else ""
             console.print(f"  [dim]✔ Round {r_num} synthesized. Reflection: {refl}...[/dim]")
         elif event == "campaign_report_saved":
             p = payload.get("path")
@@ -51,7 +52,12 @@ def main() -> None:
                 f"\n[bold green]Complete Campaign Journal saved to:[/bold green] [cyan]{p}[/cyan]"
             )
 
-    campaign = AutonomousResearchCampaign(observer_callback=on_event)
+    provider = ExternalAPIProvider(
+        api_key=os.environ.get("LLM_API_KEY", "dummy-api-key"),
+        base_url=os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1"),
+        model=os.environ.get("LLM_MODEL", "gpt-4o"),
+    )
+    campaign = AutonomousResearchCampaign(provider=provider, observer_callback=on_event)
     report = campaign.execute_campaign(
         campaign_goal=goal,
         max_rounds=2,

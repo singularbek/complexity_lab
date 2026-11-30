@@ -6,11 +6,15 @@ from complexity_lab.application.agent.campaign import (
     ResearchCampaignReport,
 )
 from complexity_lab.application.agent.models import (
+    CampaignConclusion,
     ExperimentFinding,
     ExperimentPlan,
     Hypothesis,
     PlannedExperiment,
+    ProviderStep,
+    RoundReflection,
     ScientificReport,
+    ToolCall,
 )
 from complexity_lab.application.agent.orchestrator import ScientificAgent
 from complexity_lab.application.agent.providers import (
@@ -34,6 +38,7 @@ from complexity_lab.application.agent.tools import (
 __all__ = [
     "AutonomousResearchCampaign",
     "BaseTool",
+    "CampaignConclusion",
     "CampaignRound",
     "CompareExperimentsTool",
     "DamageSpreadingTool",
@@ -46,13 +51,16 @@ __all__ = [
     "ListSimulationsTool",
     "ParameterSweepTool",
     "PlannedExperiment",
+    "ProviderStep",
     "PlotDynamicsTool",
     "PlotSweepTool",
     "RenderAnimationTool",
     "ResearchCampaignReport",
+    "RoundReflection",
     "RunExperimentTool",
     "ScientificAgent",
     "ScientificReport",
     "ToolRegistry",
+    "ToolCall",
 ]
 
