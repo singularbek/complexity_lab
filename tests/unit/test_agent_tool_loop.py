@@ -56,21 +56,63 @@ class ScriptedProvider:
         return self.steps.pop(0)
 
 
-def test_tool_call_loop_appends_tool_result_with_call_id() -> None:
-    provider = ScriptedProvider(
-        [
-            ProviderStep(
+class ToolBackedProvider:
+    def __init__(self, error_first: bool = False, unknown_id_first: bool = False) -> None:
+        self.error_first = error_first
+        self.unknown_id_first = unknown_id_first
+        self.messages: list[list[dict[str, Any]]] = []
+        self.report_count = 0
+
+    def step_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> ProviderStep:
+        self.messages.append(messages.copy())
+        _ = tools
+        tool_messages = [message for message in messages if message.get("role") == "tool"]
+        if not tool_messages or (
+            self.error_first and "error" in tool_messages[-1].get("content", "")
+        ):
+            name = "missing_tool" if self.error_first and not tool_messages else "run_experiment"
+            arguments: dict[str, Any] = {}
+            if name == "run_experiment":
+                arguments = {
+                    "parameters": {"rule": "B3/S23", "init_density": 0.25},
+                    "steps": 10,
+                    "grid_rows": 8,
+                    "grid_cols": 8,
+                }
+            return ProviderStep(
                 tool_calls=[
                     ToolCall(
-                        tool_call_id="call-1",
-                        name="list_simulations",
-                        arguments="{}",
+                        tool_call_id=f"call-{len(tool_messages)}",
+                        name=name,
+                        arguments=arguments,
                     )
                 ]
-            ),
-            ProviderStep(content=_report_json(include_finding=False)),
+            )
+
+        result = json.loads(tool_messages[-1]["content"])
+        experiment_id = "mangled" if self.unknown_id_first and self.report_count == 0 else result[
+            "experiment_id"
         ]
-    )
+        self.report_count += 1
+        report = json.loads(_report_json(include_finding=False))
+        report["experiments_executed"] = [
+            {
+                "experiment_name": "tool_test",
+                "experiment_id": experiment_id,
+                "status": "COMPLETED",
+                "key_metrics": {"mean_density": 0.5},
+                "interpretation": "Measured by the tool.",
+            }
+        ]
+        return ProviderStep(content=json.dumps(report))
+
+
+def test_tool_call_loop_appends_tool_result_with_call_id() -> None:
+    provider = ToolBackedProvider()
 
     report = ScientificAgent(provider=provider).investigate("test goal")  # type: ignore[arg-type]
 
@@ -80,25 +122,12 @@ def test_tool_call_loop_appends_tool_result_with_call_id() -> None:
         for message in provider.messages[-1]
         if message.get("role") == "tool"
     ]
-    assert tool_messages[0]["tool_call_id"] == "call-1"
-    assert "available_simulations" in tool_messages[0]["content"]
+    assert tool_messages[0]["tool_call_id"] == "call-0"
+    assert "experiment_id" in tool_messages[0]["content"]
 
 
 def test_tool_errors_are_returned_to_provider_for_recovery() -> None:
-    provider = ScriptedProvider(
-        [
-            ProviderStep(
-                tool_calls=[
-                    ToolCall(
-                        tool_call_id="call-bad",
-                        name="missing_tool",
-                        arguments=json.dumps({}),
-                    )
-                ]
-            ),
-            ProviderStep(content=_report_json(include_finding=False)),
-        ]
-    )
+    provider = ToolBackedProvider(error_first=True)
 
     ScientificAgent(provider=provider).investigate("test goal")  # type: ignore[arg-type]
 
@@ -158,10 +187,21 @@ def test_report_metrics_are_overwritten_by_tool_results() -> None:
     assert finding.parameters["grid_cols"] == 8
 
 
-def test_report_with_unknown_experiment_id_is_rejected() -> None:
-    unknown_report = json.loads(_report_json())
-    unknown_report["experiments_executed"][0]["experiment_id"] = "unknown"
-    provider = ScriptedProvider([ProviderStep(content=json.dumps(unknown_report))])
+def test_report_with_unknown_experiment_id_is_retried() -> None:
+    provider = ToolBackedProvider(unknown_id_first=True)
 
-    with pytest.raises(ValueError, match="unknown experiment_id"):
-        ScientificAgent(provider=provider).investigate("test goal")  # type: ignore[arg-type]
+    report = ScientificAgent(provider=provider).investigate("test goal")  # type: ignore[arg-type]
+
+    assert report.experiments_executed[0].experiment_id.startswith("exp_")
+    correction = provider.messages[-1][-1]
+    assert correction["role"] == "user"
+    assert "Valid experiment_ids" in correction["content"]
+
+
+def test_report_without_findings_is_rejected() -> None:
+    provider = ScriptedProvider(
+        [ProviderStep(content=_report_json(include_finding=False))]
+    )
+
+    with pytest.raises(ValueError, match="within 1 iterations"):
+        ScientificAgent(provider=provider, max_iterations=1).investigate("test goal")  # type: ignore[arg-type]

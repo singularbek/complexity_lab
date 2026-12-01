@@ -133,10 +133,23 @@ class ScientificAgent:
                 )
                 continue
 
-            report = self._enrich_report(
-                report.model_copy(update={"research_goal": research_goal}),
-                tool_results_by_experiment_id,
-            )
+            try:
+                report = self._enrich_report(
+                    report.model_copy(update={"research_goal": research_goal}),
+                    tool_results_by_experiment_id,
+                )
+            except ValueError as error:
+                last_validation_error = str(error)
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"{error} Valid experiment_ids: "
+                            f"{sorted(tool_results_by_experiment_id)}. Return corrected JSON only."
+                        ),
+                    }
+                )
+                continue
             self.observer("plan_formulated", {"hypothesis": report.hypothesis.statement})
             if output_path is not None:
                 dest = Path(output_path)
@@ -156,6 +169,11 @@ class ScientificAgent:
         report: ScientificReport,
         tool_results: dict[str, dict[str, Any]],
     ) -> ScientificReport:
+        if not tool_results:
+            raise ValueError("Report requires at least one successful experiment tool result.")
+        if not report.experiments_executed:
+            raise ValueError("Report must include at least one experiment finding.")
+
         enriched_findings = []
         for finding in report.experiments_executed:
             if finding.experiment_id not in tool_results:

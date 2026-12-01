@@ -84,10 +84,15 @@ def _tool_result_summary(result: Any) -> str:
 
 
 def _print_llm_error(error: Exception, context: str) -> None:
-    if isinstance(error, urllib.error.HTTPError):
+    if isinstance(error, TimeoutError):
+        message = "LLM request timed out; try a smaller model or raise the timeout."
+    elif isinstance(error, urllib.error.HTTPError):
         message = f"LLM request failed with HTTP {error.code}. Check LLM_BASE_URL and LLM_API_KEY."
-    elif isinstance(error, urllib.error.URLError):
-        message = f"Could not reach the LLM endpoint: {error.reason}"
+    elif isinstance(error, OSError):
+        if isinstance(error, urllib.error.URLError):
+            message = f"Could not reach the LLM endpoint: {error.reason}"
+        else:
+            message = f"LLM request failed: {error}"
     else:
         message = str(error)
     console.print(f"[bold red]{context} failed:[/bold red] {message}")
@@ -242,7 +247,7 @@ def agent(
     try:
         researcher = ScientificAgent(provider=_create_provider(), observer_callback=on_event)
         report = researcher.investigate(research_goal=goal, output_path=output)
-    except (ValueError, urllib.error.URLError) as error:
+    except (ValueError, OSError) as error:
         _print_llm_error(error, "Scientific agent")
         raise typer.Exit(code=1) from error
 
@@ -330,7 +335,7 @@ def campaign(
             max_rounds=rounds,
             output_path=output,
         )
-    except (ValueError, urllib.error.URLError) as error:
+    except (ValueError, OSError) as error:
         _print_llm_error(error, "Research campaign")
         raise typer.Exit(code=1) from error
 
