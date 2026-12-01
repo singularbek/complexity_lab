@@ -5,7 +5,7 @@ A small, typed Python laboratory for **complex-systems simulation** and **LLM-dr
 It has two cores:
 
 1. **Simulation core**: a deterministic, vectorised 2D cellular automaton engine (Life-like B/S rules) behind a pluggable simulation interface, with analysis observables (density, entropy, periodicity, damage spreading).
-2. **Agent core**: a hypothesis-driven research agent. An LLM proposes a hypothesis and an experiment plan; the code runs the experiments through schema-validated tools; the LLM synthesizes a report from the measured results.
+2. **Agent core**: a hypothesis-driven research agent. An LLM iteratively calls schema-validated tools, inspects their results, and returns a grounded report whose metrics are taken from those tool results.
 
 The guiding principle: **the LLM reasons, the code computes.** Every number in a report comes from a tool call, never from the model.
 
@@ -18,10 +18,10 @@ Requires Python 3.11+.
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -e .
-pip install pytest ruff mypy   # dev tools (configured in pyproject.toml)
+pip install -e ".[dev]"
 ```
 
-Dependencies: `numpy`, `pydantic>=2.5`, `matplotlib`, `typer`, `rich` (Pillow is used for image output and comes with matplotlib).
+Dependencies include `numpy`, `pydantic>=2.5`, `matplotlib`, `Pillow`, `typer`, and `rich`. Development dependencies are available through the `dev` extra.
 
 ---
 
@@ -154,27 +154,24 @@ Any exception during the run is captured and the experiment ends as `FAILED` wit
 
 ### Pipeline
 
-`ScientificAgent(provider, ...).investigate(goal)` runs four phases:
+`ScientificAgent(provider, ...).investigate(goal)` runs a bounded, multi-turn tool-calling loop:
 
-1. **Discover**: list registered simulations and tool schemas.
-2. **Plan**: `provider.formulate_plan(...)` returns an `ExperimentPlan` (a hypothesis plus planned experiments).
-3. **Execute**: each `PlannedExperiment` runs through the `run_experiment` tool; results become `ExperimentFinding`s.
-4. **Synthesize**: `provider.synthesize(...)` returns synthesis, conclusion and next steps, packaged as a `ScientificReport` (`.to_markdown()` renders it).
+1. **Discover**: provide registered simulation and tool schemas to the provider.
+2. **Reason and execute**: the provider may request tools over several turns; the orchestrator validates arguments, executes deterministic tools, and appends keyed `role: "tool"` results.
+3. **Synthesize**: the provider returns a JSON `ScientificReport`, which is validated and grounded against the stored tool outputs.
 
-> This is a plan, execute, synthesize pipeline. The LLM does not call tools turn by turn; the orchestrator runs them for it. The tool schemas are already in OpenAI function-calling format, so adding a real tool-calling loop is a natural next step.
+The loop is bounded by `ScientificAgent(max_iterations=8)` by default. Tool failures are returned to the model as structured error results so it can recover.
 
 ### Structured outputs (`agent/models.py`)
 
 ```
 Hypothesis(statement, reasoning, expected_outcome)
-PlannedExperiment(experiment_name, simulation_type, parameters, seed, steps, grid_size)
-ExperimentPlan(goal, hypothesis, planned_experiments)
 ExperimentFinding(experiment_name, experiment_id, status, key_metrics, interpretation)
 ScientificReport(research_goal, hypothesis, experiments_executed, synthesis,
                  conclusion, suggested_next_steps, artifacts)
 ```
 
-These are both the internal data model and the JSON contract with the LLM: `ExperimentPlan.model_json_schema()` goes into the prompt and the reply is parsed with `model_validate_json`.
+The provider-step, tool-call, reflection, and campaign-conclusion models are the typed contracts with the LLM. Final report JSON is tolerant of Markdown fences or surrounding prose, then parsed with `model_validate_json` and checked against actual tool results.
 
 ### Tools (`agent/tools.py`)
 
@@ -205,33 +202,40 @@ Schema bounds (`steps`, grid size, sweep length) cap the compute an LLM can requ
 
 ```python
 class LLMProvider(Protocol):
-    def formulate_plan(self, goal, available_simulations, tool_schemas) -> ExperimentPlan: ...
-    def synthesize(self, goal, hypothesis, findings) -> tuple[str, str, list[str]]: ...
+    def step_with_tools(self, messages, tools) -> ProviderStep: ...
+    def reflect_round(self, goal, round_number, hypothesis, findings, summary) -> RoundReflection: ...
+    def synthesize_campaign(self, goal, round_summaries) -> CampaignConclusion: ...
 ```
 
 `ExternalAPIProvider(api_key, model="gpt-4o", base_url="https://api.openai.com/v1", timeout=180.0)` talks to any OpenAI-compatible `/chat/completions` endpoint using only the standard library (`temperature=0.2`).
 
-- **Planning is a two-call prompt chain.** First a free-text hypothesis (`HYPOTHESIS_PROMPT`), then a JSON-mode call (`PLANNING_PROMPT` plus the `ExperimentPlan` schema) validated with Pydantic.
-- **Synthesis is one JSON-mode call** (`SYNTHESIS_PROMPT`) returning `synthesis`, `conclusion`, `suggested_next_steps`.
-- All calls carry `SYSTEM_PROMPT`.
-- A failed `ExperimentPlan` validation gets one corrective JSON retry that includes the invalid reply and validation error.
+- **Tool calling** sends the registered schemas to the provider and parses returned `tool_calls` into typed `ProviderStep` objects.
+- **Campaign reasoning** uses JSON-mode `RoundReflection` and `CampaignConclusion` responses validated with Pydantic.
+- All calls carry `SYSTEM_PROMPT`; final report JSON is extracted from fences or surrounding prose before validation.
 
-`LLMProvider` is a structural Protocol, so any object with those two methods works, including a test stub.
+`LLMProvider` is a structural Protocol, so any object with these three methods works, including a test stub.
 
 ### Prompt engineering (`agent/prompts.py`)
 
 - **Role framing**: autonomous research agent in complex systems.
 - **Grounding rule**: the model must not invent numerical data; every metric must come from a tool call.
-- **Explicit workflow**: formulate a falsifiable hypothesis, plan controlled experiments with fixed seeds, execute, then conclude strictly from evidence.
-- **Templates** (`str.format` placeholders): `HYPOTHESIS_PROMPT {goal, simulations}`, `PLANNING_PROMPT {statement}`, `SYNTHESIS_PROMPT {results_summary, statement}`.
+- **Explicit workflow**: formulate a falsifiable hypothesis, call tools iteratively, inspect results, then conclude strictly from evidence.
+- **Templates** (`str.format` placeholders): `TOOL_LOOP_PROMPT`, `REFLECTION_PROMPT`, and `CAMPAIGN_CONCLUSION_PROMPT`.
 
 ### Using the agent
 
 ```python
-import os
 from complexity_lab.application import ScientificAgent, ExternalAPIProvider
 
-provider = ExternalAPIProvider(api_key=os.environ["OPENAI_API_KEY"])
+# .env defaults to OpenAI; for local Ollama, set for example:
+# LLM_BASE_URL=http://localhost:11434/v1
+# LLM_API_KEY=dummy-api-key
+# LLM_MODEL=llama3.1:8b
+provider = ExternalAPIProvider(
+    api_key="dummy-api-key",
+    base_url="http://localhost:11434/v1",
+    model="llama3.1:8b",
+)
 agent = ScientificAgent(
     provider=provider,
     observer_callback=lambda event, payload: print(event),
@@ -240,7 +244,7 @@ report = agent.investigate("Compare Conway Life and HighLife", output_path="repo
 print(report.conclusion)
 ```
 
-`provider` is required. Observer events: `investigation_started`, `environment_discovered`, `plan_formulated`, `executing_experiment`, `experiment_completed`, `report_saved`, `investigation_completed`.
+`provider` is required. Observer events include `tool_call_started`, `tool_call_completed`, `executing_experiment`, `experiment_completed`, `plan_formulated`, `report_saved`, and `investigation_completed`.
 
 ### Multi-round campaigns (`agent/campaign.py`)
 
@@ -251,11 +255,11 @@ campaign = AutonomousResearchCampaign(provider=provider)      # or agent=my_agen
 report = campaign.execute_campaign("boundary effects", max_rounds=3, output_path="journal.md")
 ```
 
-Pass either an `agent` or a `provider` (otherwise `ValueError`). Each round runs a full investigation, saves a per-round report, produces a dynamics plot, writes a reflection, and refines the next sub-goal. The result is a `ResearchCampaignReport` with a chronological journal. Additional events: `campaign_started`, `round_started`, `round_completed`, `campaign_report_saved`, `campaign_completed`.
+Pass either an `agent` or a `provider` (otherwise `ValueError`). Each round runs a full investigation, summarizes observed metrics, asks the provider for a validated `RoundReflection`, produces a dynamics plot from actual finding parameters, and may refine the next sub-goal. A final provider synthesis returns a validated `CampaignConclusion` with verdict and confidence notes. The result is a `ResearchCampaignReport` with a chronological journal. Additional events: `campaign_started`, `round_started`, `round_completed`, `campaign_report_saved`, `campaign_completed`.
 
 ### Testing the agent without an LLM
 
-`tests/integration/conftest.py` provides a `StubProvider` fixture that returns a fixed plan and synthesis, so the full pipeline runs offline and deterministically:
+`tests/integration/conftest.py` provides a `StubProvider` fixture that scripts tool calls and returns validated reflection/conclusion objects, so the full pipeline runs offline and deterministically:
 
 ```python
 def test_investigation(stub_provider):
@@ -271,7 +275,7 @@ def test_investigation(stub_provider):
 
 **New tool**: define an args model with bounded fields, subclass `BaseTool` (set `name`, `description`, `args_schema`, implement `execute`), then `registry.register(tool)`.
 
-**New provider**: implement `formulate_plan` and `synthesize` and pass it as `provider=`.
+**New provider**: implement `step_with_tools`, `reflect_round`, and `synthesize_campaign` and pass it as `provider=`.
 
 ---
 
@@ -292,8 +296,7 @@ Lint and types: `ruff check src tests` and `mypy` (strict mode).
 ## Current limitations
 
 - Only the cellular automaton is implemented (`ising_model` and `hopfield_network` are reserved names).
-- The agent does not call tools in a loop yet; `tool_schemas` are accepted by providers but unused.
-- Campaign reflections and the final campaign conclusion are templated text, not derived from results.
+- The external provider is OpenAI-compatible; local models should expose a compatible `/v1/chat/completions` endpoint such as Ollama.
 - Experiments use single seeds; there are no error bars or effect sizes.
 - `ExternalAPIProvider` has no network retry or fallback; plan JSON validation gets one corrective retry.
 - Shannon entropy depends only on density; use `compute_block_entropy` for spatial structure.

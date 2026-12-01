@@ -14,6 +14,17 @@ from complexity_lab.application.agent.tools import ToolRegistry
 from complexity_lab.simulations.interfaces import SimulationRegistry
 
 
+def _extract_json(text: str) -> str:
+    """Extract a JSON object from plain text or a Markdown fenced response."""
+    text = text.strip()
+    if text.startswith("```"):
+        parts = text.split("\n", 1)
+        if len(parts) == 2:
+            text = parts[1].rsplit("```", 1)[0].strip()
+    start, end = text.find("{"), text.rfind("}")
+    return text[start : end + 1] if 0 <= start < end else text
+
+
 class ScientificAgent:
     """Agent that reasons through registered deterministic tools before reporting."""
 
@@ -108,7 +119,7 @@ class ScientificAgent:
                 continue
 
             try:
-                report = ScientificReport.model_validate_json(step.content)
+                report = ScientificReport.model_validate_json(_extract_json(step.content))
             except ValidationError as error:
                 last_validation_error = str(error)
                 messages.append(
@@ -147,22 +158,32 @@ class ScientificAgent:
     ) -> ScientificReport:
         enriched_findings = []
         for finding in report.experiments_executed:
-            result = tool_results.get(finding.experiment_id, {})
+            if finding.experiment_id not in tool_results:
+                raise ValueError(
+                    f"Report references unknown experiment_id '{finding.experiment_id}'."
+                )
+            result = tool_results[finding.experiment_id]
             execution_parameters = {
                 "seed": result.get("seed"),
                 "steps": result.get("steps_run"),
                 "grid_size": result.get("grid_size"),
             }
+            grid_size = result.get("grid_size")
+            if isinstance(grid_size, (list, tuple)) and len(grid_size) == 2:
+                execution_parameters["grid_rows"] = grid_size[0]
+                execution_parameters["grid_cols"] = grid_size[1]
             execution_parameters = {
                 key: value for key, value in execution_parameters.items() if value is not None
             }
             enriched_findings.append(
                 finding.model_copy(
                     update={
+                        "status": str(result.get("status", "FAILED")),
+                        "key_metrics": result.get("observables", {}),
                         "parameters": {
-                            **finding.parameters,
+                            **dict(result.get("parameters", {})),
                             **execution_parameters,
-                        }
+                        },
                     }
                 )
             )

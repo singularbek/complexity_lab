@@ -33,19 +33,6 @@ statistical mechanics, and emergent behavior.
    - Return a final JSON ScientificReport only after gathering sufficient tool evidence.
 """
 
-HYPOTHESIS_PROMPT = """Formulate a clear, falsifiable scientific hypothesis for:
-Goal: {goal}
-
-Available simulation engines: {simulations}
-"""
-
-PLANNING_PROMPT = """Given the hypothesis:
-"{statement}"
-
-Design a set of controlled experiments to test this hypothesis.
-Specify exact parameter settings (rules, grid sizes, boundaries, density, steps, seeds).
-"""
-
 TOOL_LOOP_PROMPT = """Investigate this research goal using the registered tools:
 {goal}
 
@@ -54,16 +41,6 @@ call. All numerical claims in the final ScientificReport must be grounded in ret
 outputs and cite the relevant experiment_id in the finding records. Do not invent results.
 When enough evidence is available, return only valid JSON matching this schema:
 {report_schema}
-"""
-
-SYNTHESIS_PROMPT = """You have executed the planned experiments with the following results:
-{results_summary}
-
-Synthesize these findings against the original hypothesis:
-"{statement}"
-
-Analyze the observables, state whether the hypothesis was supported, refuted, or inconclusive,
-and explain why based solely on the data.
 """
 
 REFLECTION_PROMPT = """Reflect on round {round_number} of the campaign for this goal:

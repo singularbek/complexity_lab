@@ -12,10 +12,10 @@ from complexity_lab.application.agent.models import (
     ScientificReport,
     ToolCall,
 )
-from complexity_lab.application.agent.orchestrator import ScientificAgent
+from complexity_lab.application.agent.orchestrator import ScientificAgent, _extract_json
 
 
-def _report_json() -> str:
+def _report_json(include_finding: bool = True) -> str:
     return ScientificReport(
         research_goal="test goal",
         hypothesis=Hypothesis(
@@ -23,15 +23,19 @@ def _report_json() -> str:
             reasoning="The tool computes the observable.",
             expected_outcome="A structured result is returned.",
         ),
-        experiments_executed=[
+        experiments_executed=(
+            [
             ExperimentFinding(
                 experiment_name="tool_test",
                 experiment_id="exp_test",
                 status="COMPLETED",
                 key_metrics={"mean_density": 0.5},
                 interpretation="Measured by the tool.",
-            )
-        ],
+                )
+            ]
+            if include_finding
+            else []
+        ),
         synthesis="The tool returned a measured result.",
         conclusion="INCONCLUSIVE pending more seeds.",
     ).model_dump_json()
@@ -64,7 +68,7 @@ def test_tool_call_loop_appends_tool_result_with_call_id() -> None:
                     )
                 ]
             ),
-            ProviderStep(content=_report_json()),
+            ProviderStep(content=_report_json(include_finding=False)),
         ]
     )
 
@@ -92,7 +96,7 @@ def test_tool_errors_are_returned_to_provider_for_recovery() -> None:
                     )
                 ]
             ),
-            ProviderStep(content=_report_json()),
+            ProviderStep(content=_report_json(include_finding=False)),
         ]
     )
 
@@ -124,3 +128,40 @@ def test_tool_loop_obeys_max_iterations() -> None:
 
     with pytest.raises(ValueError, match="within 2 iterations"):
         ScientificAgent(provider=provider, max_iterations=2).investigate("test goal")  # type: ignore[arg-type]
+
+
+def test_final_report_json_can_be_extracted_from_markdown() -> None:
+    assert _extract_json("Here is the report:\n```json\n{\"value\": 1}\n```") == (
+        '{"value": 1}'
+    )
+
+
+def test_report_metrics_are_overwritten_by_tool_results() -> None:
+    agent = ScientificAgent(provider=ScriptedProvider([]))  # type: ignore[arg-type]
+    finding = agent._enrich_report(
+        ScientificReport.model_validate_json(_report_json()),
+        {
+            "exp_test": {
+                "status": "COMPLETED",
+                "observables": {"mean_density": 0.25},
+                "parameters": {"rule": "B3/S23"},
+                "seed": 7,
+                "steps_run": 10,
+                "grid_size": [8, 8],
+            }
+        },
+    ).experiments_executed[0]
+    assert finding.key_metrics["mean_density"] != 0.5
+    assert finding.status == "COMPLETED"
+    assert finding.parameters["rule"] == "B3/S23"
+    assert finding.parameters["grid_rows"] == 8
+    assert finding.parameters["grid_cols"] == 8
+
+
+def test_report_with_unknown_experiment_id_is_rejected() -> None:
+    unknown_report = json.loads(_report_json())
+    unknown_report["experiments_executed"][0]["experiment_id"] = "unknown"
+    provider = ScriptedProvider([ProviderStep(content=json.dumps(unknown_report))])
+
+    with pytest.raises(ValueError, match="unknown experiment_id"):
+        ScientificAgent(provider=provider).investigate("test goal")  # type: ignore[arg-type]

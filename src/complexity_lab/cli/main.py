@@ -1,6 +1,9 @@
 """Command Line Interface entry point for the Complex Systems Laboratory."""
 
+import contextlib
+import json
 import os
+import urllib.error
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -47,6 +50,47 @@ def _create_provider() -> ExternalAPIProvider:
         base_url=os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1"),
         model=os.environ.get("LLM_MODEL", "gpt-4o"),
     )
+
+
+def _tool_call_label(payload: dict[str, Any]) -> tuple[str, str]:
+    call = payload.get("tool_call")
+    name = str(getattr(call, "name", "unknown_tool"))
+    arguments = getattr(call, "arguments", {})
+    if isinstance(arguments, str):
+        with contextlib.suppress(json.JSONDecodeError):
+            arguments = json.loads(arguments)
+    if not isinstance(arguments, dict):
+        arguments = {"arguments": arguments}
+    compact = json.dumps(arguments, default=str, separators=(",", ":"))
+    return name, compact[:240]
+
+
+def _tool_result_summary(result: Any) -> str:
+    if not isinstance(result, dict):
+        return str(result)
+    if result.get("error"):
+        return f"error={result['error']}"
+    if result.get("experiment_id"):
+        observables = result.get("observables", {})
+        return (
+            f"experiment_id={result['experiment_id']}, "
+            f"density={observables.get('mean_density', 'n/a')}, "
+            f"entropy={observables.get('final_entropy', 'n/a')}, "
+            f"periodic={observables.get('is_periodic', 'n/a')}"
+        )
+    if result.get("available_simulations"):
+        return f"available_simulations={result['available_simulations']}"
+    return ", ".join(f"{key}={value}" for key, value in result.items())[:240]
+
+
+def _print_llm_error(error: Exception, context: str) -> None:
+    if isinstance(error, urllib.error.HTTPError):
+        message = f"LLM request failed with HTTP {error.code}. Check LLM_BASE_URL and LLM_API_KEY."
+    elif isinstance(error, urllib.error.URLError):
+        message = f"Could not reach the LLM endpoint: {error.reason}"
+    else:
+        message = str(error)
+    console.print(f"[bold red]{context} failed:[/bold red] {message}")
 
 
 @app.command()
@@ -181,22 +225,26 @@ def agent(
         elif event == "executing_experiment":
             exp_name = payload.get("name")
             console.print(f"[dim]Executing deterministic experiment: {exp_name}...[/dim]")
+        elif event == "tool_call_started":
+            name, arguments = _tool_call_label(payload)
+            console.print(f"[bold cyan]Tool call:[/bold cyan] {name}({arguments})")
+        elif event == "tool_call_completed":
+            console.print(
+                f"[dim]Tool result:[/dim] {_tool_result_summary(payload.get('result'))}"
+            )
         elif event == "experiment_completed":
-            f = payload.get("finding")
-            if f is not None:
-                obs = f.key_metrics
-                console.print(
-                    f"  -> [bold]{f.experiment_name}[/bold]: "
-                    f"Density={obs.get('mean_density', 0.0):.4f}, "
-                    f"Entropy={obs.get('final_entropy', 0.0):.4f}b, "
-                    f"Periodic={obs.get('is_periodic')} (T={obs.get('period')})"
-                )
+            result = payload.get("result", {})
+            console.print(f"  -> [bold]Experiment completed:[/bold] {_tool_result_summary(result)}")
         elif event == "report_saved":
             path = payload.get("path")
             console.print(f"[bold green]Report saved to:[/bold green] [cyan]{path}[/cyan]")
 
-    researcher = ScientificAgent(provider=_create_provider(), observer_callback=on_event)
-    report = researcher.investigate(research_goal=goal, output_path=output)
+    try:
+        researcher = ScientificAgent(provider=_create_provider(), observer_callback=on_event)
+        report = researcher.investigate(research_goal=goal, output_path=output)
+    except (ValueError, urllib.error.URLError) as error:
+        _print_llm_error(error, "Scientific agent")
+        raise typer.Exit(code=1) from error
 
     console.print("\n" + "=" * 60)
     console.print(Panel(report.synthesis, title="Synthesis", border_style="green"))
@@ -267,13 +315,24 @@ def campaign(
             console.print(
                 f"\n[bold green]Campaign Journal persisted to:[/bold green] [cyan]{p}[/cyan]"
             )
+        elif event == "tool_call_started":
+            name, arguments = _tool_call_label(payload)
+            console.print(f"[bold cyan]Tool call:[/bold cyan] {name}({arguments})")
+        elif event == "tool_call_completed":
+            console.print(
+                f"[dim]Tool result:[/dim] {_tool_result_summary(payload.get('result'))}"
+            )
 
-    runner = AutonomousResearchCampaign(provider=_create_provider(), observer_callback=on_event)
-    camp_report = runner.execute_campaign(
-        campaign_goal=goal,
-        max_rounds=rounds,
-        output_path=output,
-    )
+    try:
+        runner = AutonomousResearchCampaign(provider=_create_provider(), observer_callback=on_event)
+        camp_report = runner.execute_campaign(
+            campaign_goal=goal,
+            max_rounds=rounds,
+            output_path=output,
+        )
+    except (ValueError, urllib.error.URLError) as error:
+        _print_llm_error(error, "Research campaign")
+        raise typer.Exit(code=1) from error
 
     console.print("\n" + "=" * 60)
     console.print(Panel(camp_report.meta_synthesis, title="Meta-Synthesis", border_style="green"))
@@ -284,6 +343,8 @@ def campaign(
             border_style="yellow",
         )
     )
+    console.print(f"[bold]Verdict:[/bold] {camp_report.verdict}")
+    console.print(f"[bold]Confidence notes:[/bold] {camp_report.confidence_notes}")
 
 
 if __name__ == "__main__":

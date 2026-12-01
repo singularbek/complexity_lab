@@ -9,7 +9,6 @@ from pydantic import ValidationError
 from complexity_lab.application.agent.models import (
     CampaignConclusion,
     ExperimentFinding,
-    ExperimentPlan,
     Hypothesis,
     ProviderStep,
     RoundReflection,
@@ -17,34 +16,13 @@ from complexity_lab.application.agent.models import (
 )
 from complexity_lab.application.agent.prompts import (
     CAMPAIGN_CONCLUSION_PROMPT,
-    HYPOTHESIS_PROMPT,
-    PLANNING_PROMPT,
     REFLECTION_PROMPT,
-    SYNTHESIS_PROMPT,
     SYSTEM_PROMPT,
 )
 
 
 class LLMProvider(Protocol):
     """Protocol for LLM reasoning engines that power the Scientific Agent."""
-
-    def formulate_plan(
-        self,
-        goal: str,
-        available_simulations: list[str],
-        tool_schemas: list[dict[str, Any]],
-    ) -> ExperimentPlan:
-        """Formulate a scientific hypothesis and generate a controlled experiment plan."""
-        ...
-
-    def synthesize(
-        self,
-        goal: str,
-        hypothesis: Hypothesis,
-        findings: list[ExperimentFinding],
-    ) -> tuple[str, str, list[str]]:
-        """Synthesize empirical findings into (synthesis_text, conclusion, next_steps)."""
-        ...
 
     def step_with_tools(
         self,
@@ -75,11 +53,7 @@ class LLMProvider(Protocol):
 
 
 class ExternalAPIProvider:
-    """Provider connecting to an external OpenAI-compatible LLM endpoint.
-
-    Uses the structured prompts from prompts.py to guide the model through
-    hypothesis formulation, experiment planning, and synthesis.
-    """
+    """Provider connecting to an external OpenAI-compatible LLM endpoint."""
 
     def __init__(
         self,
@@ -174,94 +148,6 @@ class ExternalAPIProvider:
             return model_type.model_validate_json(
                 self._call_api(retry_messages, json_mode=True)
             )
-
-    def formulate_plan(
-        self,
-        goal: str,
-        available_simulations: list[str],
-        tool_schemas: list[dict[str, Any]],
-    ) -> ExperimentPlan:
-        """Build hypothesis + experiment plan using structured prompts."""
-        _ = tool_schemas  # schemas available for future tool-call mode
-        sim_list = (
-            ", ".join(available_simulations)
-            if available_simulations
-            else "cellular_automaton"
-        )
-
-        # Step 1: formulate hypothesis
-        hyp_user = HYPOTHESIS_PROMPT.format(goal=goal, simulations=sim_list)
-        hyp_resp = self._call_api(
-            [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": hyp_user},
-            ]
-        )
-
-        # Step 2: design experiments (JSON)
-        plan_schema = ExperimentPlan.model_json_schema()
-        plan_user = (
-            PLANNING_PROMPT.format(statement=hyp_resp.strip())
-            + f"\n\nRespond with valid JSON matching this schema:\n{plan_schema}"
-            + f"\n\nUse goal: {goal!r}"
-        )
-        plan_resp = self._call_api(
-            [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": plan_user},
-            ],
-            json_mode=True,
-        )
-        try:
-            return ExperimentPlan.model_validate_json(plan_resp)
-        except ValidationError as error:
-            correction_messages = [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": plan_user},
-                {"role": "assistant", "content": plan_resp},
-                {
-                    "role": "user",
-                    "content": (
-                        "The JSON response failed validation. Return corrected JSON only, "
-                        f"matching the schema above. Validation error:\n{error}"
-                    ),
-                },
-            ]
-            corrected_plan_resp = self._call_api(correction_messages, json_mode=True)
-            return ExperimentPlan.model_validate_json(corrected_plan_resp)
-
-    def synthesize(
-        self,
-        goal: str,
-        hypothesis: Hypothesis,
-        findings: list[ExperimentFinding],
-    ) -> tuple[str, str, list[str]]:
-        """Synthesize findings using the SYNTHESIS_PROMPT, returning structured JSON."""
-        _ = goal
-        results_summary = "\n".join(
-            f"- {f.experiment_name}: {f.key_metrics}" for f in findings
-        )
-        synth_user = (
-            SYNTHESIS_PROMPT.format(
-                results_summary=results_summary,
-                statement=hypothesis.statement,
-            )
-            + "\n\nRespond with JSON: {\"synthesis\": str, \"conclusion\": str, "
-            "\"suggested_next_steps\": list[str]}"
-        )
-        resp = self._call_api(
-            [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": synth_user},
-            ],
-            json_mode=True,
-        )
-        data: dict[str, Any] = json.loads(resp)
-        return (
-            str(data.get("synthesis", "")),
-            str(data.get("conclusion", "")),
-            list(data.get("suggested_next_steps", [])),
-        )
 
     def reflect_round(
         self,
