@@ -95,6 +95,16 @@ def _print_llm_error(error: Exception, context: str) -> None:
             message = f"LLM request failed: {error}"
     else:
         message = str(error)
+    finish_reason = getattr(error, "finish_reason", None)
+    raw_reply = getattr(error, "raw_reply", None)
+    if finish_reason is not None:
+        message += f" finish_reason={finish_reason}."
+    if raw_reply:
+        if len(raw_reply) <= 400:
+            excerpt = raw_reply
+        else:
+            excerpt = f"{raw_reply[:200]} ... {raw_reply[-200:]}"
+        message += f" Last raw reply start/end: {excerpt!r}"
     console.print(f"[bold red]{context} failed:[/bold red] {message}")
 
 

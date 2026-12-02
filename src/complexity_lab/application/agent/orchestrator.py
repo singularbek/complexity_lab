@@ -14,6 +14,20 @@ from complexity_lab.application.agent.tools import ToolRegistry
 from complexity_lab.simulations.interfaces import SimulationRegistry
 
 
+class AgentRunError(ValueError):
+    """A user-facing failure with provider response diagnostics attached."""
+
+    def __init__(
+        self,
+        message: str,
+        finish_reason: str | None = None,
+        raw_reply: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.finish_reason = finish_reason
+        self.raw_reply = raw_reply
+
+
 def _extract_json(text: str) -> str:
     """Extract a JSON object from plain text or a Markdown fenced response."""
     text = text.strip()
@@ -23,6 +37,34 @@ def _extract_json(text: str) -> str:
             text = parts[1].rsplit("```", 1)[0].strip()
     start, end = text.find("{"), text.rfind("}")
     return text[start : end + 1] if 0 <= start < end else text
+
+
+def _compact_for_model(value: Any, depth: int = 0) -> Any:
+    """Keep model-facing tool messages bounded while retaining useful extremes."""
+    if depth >= 4:
+        return str(value)
+    if isinstance(value, dict):
+        return {str(key): _compact_for_model(item, depth + 1) for key, item in value.items()}
+    if isinstance(value, list):
+        if len(value) > 20:
+            return [
+                *[_compact_for_model(item, depth + 1) for item in value[:10]],
+                {"truncated_items": len(value) - 20},
+                *[_compact_for_model(item, depth + 1) for item in value[-10:]],
+            ]
+        return [_compact_for_model(item, depth + 1) for item in value]
+    if isinstance(value, str) and len(value) > 1000:
+        return f"{value[:500]}...[truncated {len(value) - 1000} chars]...{value[-500:]}"
+    return value
+
+
+def _bounded_excerpt(text: str, limit: int = 400) -> str:
+    """Keep retry diagnostics small while preserving the beginning and end."""
+    if len(text) <= limit:
+        return text
+    head = limit // 2
+    tail = limit - head
+    return f"{text[:head]}...[truncated]...{text[-tail:]}"
 
 
 class ScientificAgent:
@@ -64,10 +106,21 @@ class ScientificAgent:
             },
         ]
         last_validation_error = ""
+        last_finish_reason: str | None = None
+        last_raw_reply: str | None = None
         tool_results_by_experiment_id: dict[str, dict[str, Any]] = {}
 
         for iteration in range(1, self.max_iterations + 1):
             step = self.provider.step_with_tools(messages=messages, tools=tool_schemas)
+            last_finish_reason = step.finish_reason
+            last_raw_reply = step.content
+            if step.finish_reason == "length":
+                raise AgentRunError(
+                    "Reply was cut off (finish_reason=length). Increase Ollama's context "
+                    "length or shorten the prompt.",
+                    finish_reason=step.finish_reason,
+                    raw_reply=step.content,
+                )
             assistant_message: dict[str, Any] = {
                 "role": "assistant",
                 "content": step.content,
@@ -102,7 +155,7 @@ class ScientificAgent:
                         {
                             "role": "tool",
                             "tool_call_id": call.tool_call_id,
-                            "content": json.dumps(result, default=str),
+                            "content": json.dumps(_compact_for_model(result), default=str),
                         }
                     )
                     self.observer(
@@ -127,10 +180,13 @@ class ScientificAgent:
                         "role": "user",
                         "content": (
                             "The final response failed ScientificReport validation. Return only "
-                            f"corrected JSON matching the schema. Error:\n{error}"
+                            "corrected JSON matching the schema. "
+                            f"Response excerpt:\n{_bounded_excerpt(step.content)}\n"
+                            f"Validation error:\n{_bounded_excerpt(str(error))}"
                         ),
                     }
                 )
+                messages[-2]["content"] = _bounded_excerpt(step.content)
                 continue
 
             try:
@@ -159,9 +215,11 @@ class ScientificAgent:
             self.observer("investigation_completed", {"report": report})
             return report
 
-        raise ValueError(
+        raise AgentRunError(
             f"Provider did not return a valid ScientificReport within {self.max_iterations} "
-            f"iterations: {last_validation_error}"
+            f"iterations: {last_validation_error}",
+            finish_reason=last_finish_reason,
+            raw_reply=last_raw_reply,
         )
 
     @staticmethod

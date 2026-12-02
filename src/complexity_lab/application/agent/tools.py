@@ -103,7 +103,7 @@ class InspectSimulationTool(BaseTool):
             sim_cls = SimulationRegistry.get(simulation_name)
             sim_instance = sim_cls()
             param_schema = getattr(sim_instance, "_param_schema", None)
-            schema_json = param_schema.model_json_schema() if param_schema else {}
+            schema_json = _compact_parameter_schema(param_schema)
 
             details: dict[str, Any] = {
                 "name": simulation_name,
@@ -126,6 +126,33 @@ class InspectSimulationTool(BaseTool):
             return details
         except Exception as e:
             return {"error": f"Failed to inspect simulation '{simulation_name}': {e}"}
+
+
+def _compact_parameter_schema(param_schema: type[BaseModel] | None) -> dict[str, Any]:
+    """Describe model fields without sending the full nested JSON schema."""
+    if param_schema is None:
+        return {"fields": []}
+    schema = param_schema.model_json_schema()
+    properties = schema.get("properties", {})
+    required = set(schema.get("required", []))
+    fields: list[dict[str, Any]] = []
+    for name, definition in properties.items():
+        if not isinstance(definition, dict):
+            continue
+        field: dict[str, Any] = {
+            "name": name,
+            "type": definition.get("type", "object"),
+            "required": name in required,
+        }
+        if "default" in definition:
+            field["default"] = definition["default"]
+        if "enum" in definition:
+            field["allowed_values"] = definition["enum"]
+        for key in ("minimum", "maximum", "minItems", "maxItems"):
+            if key in definition:
+                field[key] = definition[key]
+        fields.append(field)
+    return {"fields": fields}
 
 
 # ---------------------------------------------------------------------------

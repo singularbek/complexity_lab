@@ -12,7 +12,11 @@ from complexity_lab.application.agent.models import (
     ScientificReport,
     ToolCall,
 )
-from complexity_lab.application.agent.orchestrator import ScientificAgent, _extract_json
+from complexity_lab.application.agent.orchestrator import (
+    AgentRunError,
+    ScientificAgent,
+    _extract_json,
+)
 
 
 def _report_json(include_finding: bool = True) -> str:
@@ -205,3 +209,31 @@ def test_report_without_findings_is_rejected() -> None:
 
     with pytest.raises(ValueError, match="within 1 iterations"):
         ScientificAgent(provider=provider, max_iterations=1).investigate("test goal")  # type: ignore[arg-type]
+
+
+def test_cutoff_finish_reason_is_reported() -> None:
+    provider = ScriptedProvider([ProviderStep(finish_reason="length", content="partial")])
+
+    with pytest.raises(AgentRunError, match="finish_reason=length") as failure:
+        ScientificAgent(provider=provider).investigate("test goal")  # type: ignore[arg-type]
+
+    assert failure.value.finish_reason == "length"
+    assert failure.value.raw_reply == "partial"
+
+
+def test_invalid_json_retry_keeps_response_excerpt_bounded() -> None:
+    invalid = "x" * 2000
+    provider = ScriptedProvider(
+        [
+            ProviderStep(content=invalid),
+            ProviderStep(content=_report_json(include_finding=False)),
+        ]
+    )
+
+    with pytest.raises(ValueError, match="within 2 iterations"):
+        ScientificAgent(provider=provider, max_iterations=2).investigate("test goal")  # type: ignore[arg-type]
+
+    correction = provider.messages[-1][-1]["content"]
+    assert len(correction) < 1000
+    assert "x" * 200 in correction
+    assert "x" * 401 not in correction

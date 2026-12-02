@@ -126,6 +126,7 @@ class ExternalAPIProvider:
         return ProviderStep(
             content=str(content) if content is not None else None,
             tool_calls=tool_calls,
+            finish_reason=result["choices"][0].get("finish_reason"),
         )
 
     def _call_validated_json(

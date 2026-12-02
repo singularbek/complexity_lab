@@ -45,6 +45,20 @@ def test_inspect_simulation_tool() -> None:
     assert "supported_boundary_conditions" in res
     assert "conway_life" in res["canonical_rules"]
     assert "available_patterns" in res
+    fields = res["parameter_schema"]["fields"]
+    allowed_keys = {
+        "name",
+        "type",
+        "required",
+        "default",
+        "allowed_values",
+        "minimum",
+        "maximum",
+        "minItems",
+        "maxItems",
+    }
+    assert all(set(field) <= allowed_keys for field in fields)
+    assert len(str(res["parameter_schema"])) < 2500
 
 
 @pytest.mark.unit
