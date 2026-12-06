@@ -167,3 +167,12 @@ class ScientificReport(BaseModel):
                 lines.append(f"- `{art}`")
 
         return "\n".join(lines)
+
+
+class FinalReportDraft(BaseModel):
+    """LLM-authored report fields; empirical findings are filled by Python."""
+
+    hypothesis: Hypothesis
+    synthesis: str = Field(..., min_length=1)
+    conclusion: str = Field(..., min_length=1)
+    suggested_next_steps: list[str] = Field(default_factory=list)

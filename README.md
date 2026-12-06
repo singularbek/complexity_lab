@@ -160,7 +160,7 @@ Any exception during the run is captured and the experiment ends as `FAILED` wit
 2. **Reason and execute**: the provider may request tools over several turns; the orchestrator validates arguments, executes deterministic tools, and appends keyed `role: "tool"` results.
 3. **Synthesize**: the provider returns a JSON `ScientificReport`, which is validated and grounded against the stored tool outputs.
 
-The loop is bounded by `ScientificAgent(max_iterations=8)` by default. Tool failures are returned to the model as structured error results so it can recover.
+The loop is bounded by `ScientificAgent(max_iterations=5)` by default. Tool failures are returned to the model as structured error results so it can recover.
 
 ### Structured outputs (`agent/models.py`)
 
@@ -231,6 +231,10 @@ from complexity_lab.application import ScientificAgent, ExternalAPIProvider
 # LLM_BASE_URL=http://localhost:11434/v1
 # LLM_API_KEY=dummy-api-key
 # LLM_MODEL=llama3.1:8b
+# LLM_TIMEOUT=300
+# LLM_MAX_TOKENS=2048
+# AGENT_MAX_ITERATIONS=5
+# CAMPAIGN_ROUNDS=2
 provider = ExternalAPIProvider(
     api_key="dummy-api-key",
     base_url="http://localhost:11434/v1",
@@ -242,6 +246,15 @@ agent = ScientificAgent(
 )
 report = agent.investigate("Compare Conway Life and HighLife", output_path="report.md")
 print(report.conclusion)
+```
+
+The CLI accepts `--model`, `--base-url`, `--timeout`, `--max-tokens`, and
+`--max-iterations`; campaign also accepts `--rounds`. Each flag takes precedence
+over its corresponding environment variable. For example:
+
+```bash
+scientific-lab agent --model gemma4:e4b --base-url http://localhost:11434/v1 --timeout 300
+scientific-lab campaign --rounds 3 --max-iterations 5
 ```
 
 `provider` is required. Observer events include `tool_call_started`, `tool_call_completed`, `executing_experiment`, `experiment_completed`, `plan_formulated`, `report_saved`, and `investigation_completed`.

@@ -23,9 +23,10 @@ class StubProvider:
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        json_mode: bool = False,
     ) -> ProviderStep:
-        _ = tools
-        if len(messages) == 2:
+        _ = tools, json_mode
+        if len(messages) == 2 and not json_mode:
             return ProviderStep(
                 tool_calls=[
                     ToolCall(
@@ -63,6 +64,24 @@ class StubProvider:
                         },
                     ),
                 ]
+            )
+
+        if json_mode:
+            return ProviderStep(
+                content=json.dumps(
+                    {
+                        "hypothesis": {
+                            "statement": "Periodic boundaries preserve density.",
+                            "reasoning": "The deterministic comparison measured both cases.",
+                            "expected_outcome": "Periodic boundaries retain more activity.",
+                        },
+                        "synthesis": "The verified tool results provide the comparison.",
+                        "conclusion": (
+                            "The comparison is consistent with the hypothesis, pending more seeds."
+                        ),
+                        "suggested_next_steps": ["Repeat with additional seeds."],
+                    }
+                )
             )
 
         tool_results = [

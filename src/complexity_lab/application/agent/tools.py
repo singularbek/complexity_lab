@@ -1,6 +1,7 @@
 """Scientific tools interface providing explicit, schema-validated execution for LLMs."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -727,6 +728,7 @@ class ToolRegistry:
     def list_tools(self) -> list[BaseTool]:
         return list(self._tools.values())
 
-    def get_schemas(self) -> list[dict[str, Any]]:
-        """Return function calling schemas for all registered tools."""
-        return [tool.to_json_schema() for tool in self._tools.values()]
+    def get_schemas(self, names: Iterable[str] | None = None) -> list[dict[str, Any]]:
+        """Return function-calling schemas for selected or all registered tools."""
+        tools = self._tools.values() if names is None else (self._tools[name] for name in names)
+        return [tool.to_json_schema() for tool in tools]

@@ -54,9 +54,10 @@ class ScriptedProvider:
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        json_mode: bool = False,
     ) -> ProviderStep:
         self.messages.append(messages.copy())
-        _ = tools
+        _ = tools, json_mode
         return self.steps.pop(0)
 
 
@@ -71,9 +72,25 @@ class ToolBackedProvider:
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        json_mode: bool = False,
     ) -> ProviderStep:
         self.messages.append(messages.copy())
         _ = tools
+        if json_mode:
+            return ProviderStep(
+                content=json.dumps(
+                    {
+                        "hypothesis": {
+                            "statement": "The tool output is measurable.",
+                            "reasoning": "The tool computes the observable.",
+                            "expected_outcome": "A structured result is returned.",
+                        },
+                        "synthesis": "The tool returned a measured result.",
+                        "conclusion": "INCONCLUSIVE pending more seeds.",
+                        "suggested_next_steps": [],
+                    }
+                )
+            )
         tool_messages = [message for message in messages if message.get("role") == "tool"]
         if not tool_messages or (
             self.error_first and "error" in tool_messages[-1].get("content", "")
@@ -123,7 +140,8 @@ def test_tool_call_loop_appends_tool_result_with_call_id() -> None:
     assert report.research_goal == "test goal"
     tool_messages = [
         message
-        for message in provider.messages[-1]
+        for batch in provider.messages
+        for message in batch
         if message.get("role") == "tool"
     ]
     assert tool_messages[0]["tool_call_id"] == "call-0"
@@ -137,7 +155,8 @@ def test_tool_errors_are_returned_to_provider_for_recovery() -> None:
 
     tool_message = next(
         message
-        for message in provider.messages[-1]
+        for batch in provider.messages
+        for message in batch
         if message.get("role") == "tool"
     )
     assert "could not be executed" in tool_message["content"]
@@ -197,9 +216,6 @@ def test_report_with_unknown_experiment_id_is_retried() -> None:
     report = ScientificAgent(provider=provider).investigate("test goal")  # type: ignore[arg-type]
 
     assert report.experiments_executed[0].experiment_id.startswith("exp_")
-    correction = provider.messages[-1][-1]
-    assert correction["role"] == "user"
-    assert "Valid experiment_ids" in correction["content"]
 
 
 def test_report_without_findings_is_rejected() -> None:
@@ -207,7 +223,7 @@ def test_report_without_findings_is_rejected() -> None:
         [ProviderStep(content=_report_json(include_finding=False))]
     )
 
-    with pytest.raises(ValueError, match="within 1 iterations"):
+    with pytest.raises(ValueError, match="experiment tool results"):
         ScientificAgent(provider=provider, max_iterations=1).investigate("test goal")  # type: ignore[arg-type]
 
 
@@ -221,7 +237,7 @@ def test_cutoff_finish_reason_is_reported() -> None:
     assert failure.value.raw_reply == "partial"
 
 
-def test_invalid_json_retry_keeps_response_excerpt_bounded() -> None:
+def test_invalid_final_json_reports_bounded_diagnostics() -> None:
     invalid = "x" * 2000
     provider = ScriptedProvider(
         [
@@ -230,10 +246,7 @@ def test_invalid_json_retry_keeps_response_excerpt_bounded() -> None:
         ]
     )
 
-    with pytest.raises(ValueError, match="within 2 iterations"):
+    with pytest.raises(AgentRunError, match="experiment tool results") as failure:
         ScientificAgent(provider=provider, max_iterations=2).investigate("test goal")  # type: ignore[arg-type]
 
-    correction = provider.messages[-1][-1]["content"]
-    assert len(correction) < 1000
-    assert "x" * 200 in correction
-    assert "x" * 401 not in correction
+    assert failure.value.raw_reply == invalid

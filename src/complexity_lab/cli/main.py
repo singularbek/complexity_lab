@@ -44,11 +44,36 @@ def _load_dotenv() -> None:
 _load_dotenv()
 
 
-def _create_provider() -> ExternalAPIProvider:
+def _is_ollama_url(base_url: str) -> bool:
+    """Return whether a provider URL points at the local Ollama OpenAI API."""
+    normalized = base_url.lower().rstrip("/")
+    return normalized in {
+        "http://localhost:11434/v1",
+        "http://127.0.0.1:11434/v1",
+    }
+
+
+def _create_provider(
+    model: str | None = None,
+    base_url: str | None = None,
+    timeout: float | None = None,
+    max_tokens: int | None = None,
+) -> ExternalAPIProvider:
+    resolved_base_url = base_url or os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1")
+    configured_key = os.environ.get("LLM_API_KEY")
+    if configured_key is None and _is_ollama_url(resolved_base_url):
+        configured_key = "dummy-api-key"
+    api_key = configured_key or "dummy-api-key"
     return ExternalAPIProvider(
-        api_key=os.environ.get("LLM_API_KEY", "dummy-api-key"),
-        base_url=os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1"),
-        model=os.environ.get("LLM_MODEL", "gpt-4o"),
+        api_key=api_key,
+        base_url=resolved_base_url,
+        model=model or os.environ.get("LLM_MODEL", "gpt-4o"),
+        timeout=timeout if timeout is not None else float(os.environ.get("LLM_TIMEOUT", "180")),
+        max_tokens=(
+            max_tokens
+            if max_tokens is not None
+            else int(os.environ.get("LLM_MAX_TOKENS", "2048"))
+        ),
     )
 
 
@@ -222,6 +247,29 @@ def agent(
             help="Optional path to save Markdown scientific report",
         ),
     ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="LLM model; defaults to LLM_MODEL or gpt-4o"),
+    ] = None,
+    base_url: Annotated[
+        str | None,
+        typer.Option("--base-url", help="OpenAI-compatible LLM URL; defaults to LLM_BASE_URL"),
+    ] = None,
+    timeout: Annotated[
+        float | None,
+        typer.Option("--timeout", help="LLM request timeout in seconds; defaults to LLM_TIMEOUT"),
+    ] = None,
+    max_tokens: Annotated[
+        int | None,
+        typer.Option("--max-tokens", help="Maximum generated tokens; defaults to LLM_MAX_TOKENS"),
+    ] = None,
+    max_iterations: Annotated[
+        int | None,
+        typer.Option(
+            "--max-iterations",
+            help="Maximum agent tool turns; defaults to AGENT_MAX_ITERATIONS or 5",
+        ),
+    ] = None,
 ) -> None:
     """Launch the Autonomous Scientific Agent to investigate a research goal."""
     console.print(
@@ -255,7 +303,18 @@ def agent(
             console.print(f"[bold green]Report saved to:[/bold green] [cyan]{path}[/cyan]")
 
     try:
-        researcher = ScientificAgent(provider=_create_provider(), observer_callback=on_event)
+        researcher = ScientificAgent(
+            provider=_create_provider(
+                model=model,
+                base_url=base_url,
+                timeout=timeout,
+                max_tokens=max_tokens,
+            ),
+            observer_callback=on_event,
+            max_iterations=max_iterations
+            if max_iterations is not None
+            else int(os.environ.get("AGENT_MAX_ITERATIONS", "5")),
+        )
         report = researcher.investigate(research_goal=goal, output_path=output)
     except (ValueError, OSError) as error:
         _print_llm_error(error, "Scientific agent")
@@ -288,13 +347,13 @@ def campaign(
         ),
     ] = "Investigate phase transitions and perturbation stability across boundary conditions",
     rounds: Annotated[
-        int,
+        int | None,
         typer.Option(
             "--rounds",
             "-r",
-            help="Number of iterative research rounds to execute",
+            help="Number of iterative research rounds; defaults to CAMPAIGN_ROUNDS or 2",
         ),
-    ] = 2,
+    ] = None,
     output: Annotated[
         Path | None,
         typer.Option(
@@ -303,13 +362,37 @@ def campaign(
             help="Optional file path to persist the full campaign journal",
         ),
     ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="LLM model; defaults to LLM_MODEL or gpt-4o"),
+    ] = None,
+    base_url: Annotated[
+        str | None,
+        typer.Option("--base-url", help="OpenAI-compatible LLM URL; defaults to LLM_BASE_URL"),
+    ] = None,
+    timeout: Annotated[
+        float | None,
+        typer.Option("--timeout", help="LLM request timeout in seconds; defaults to LLM_TIMEOUT"),
+    ] = None,
+    max_tokens: Annotated[
+        int | None,
+        typer.Option("--max-tokens", help="Maximum generated tokens; defaults to LLM_MAX_TOKENS"),
+    ] = None,
+    max_iterations: Annotated[
+        int | None,
+        typer.Option(
+            "--max-iterations",
+            help="Maximum agent tool turns per round; defaults to AGENT_MAX_ITERATIONS or 5",
+        ),
+    ] = None,
 ) -> None:
     """Launch an Autonomous Multi-Round Research Campaign with reflective hypothesis refinement."""
+    scheduled_rounds = rounds if rounds is not None else int(os.environ.get("CAMPAIGN_ROUNDS", "2"))
     console.print(
         Panel(
             f"[bold cyan]Autonomous Scientific Campaign Initiated[/bold cyan]\n"
             f"Campaign Goal: [yellow]{goal}[/yellow]\n"
-            f"Scheduled Rounds: [magenta]{rounds}[/magenta]",
+            f"Scheduled Rounds: [magenta]{scheduled_rounds}[/magenta]",
             title="Complex Systems Research Campaign",
             border_style="cyan",
         )
@@ -339,10 +422,23 @@ def campaign(
             )
 
     try:
-        runner = AutonomousResearchCampaign(provider=_create_provider(), observer_callback=on_event)
+        provider = _create_provider(
+            model=model,
+            base_url=base_url,
+            timeout=timeout,
+            max_tokens=max_tokens,
+        )
+        researcher = ScientificAgent(
+            provider=provider,
+            observer_callback=on_event,
+            max_iterations=max_iterations
+            if max_iterations is not None
+            else int(os.environ.get("AGENT_MAX_ITERATIONS", "5")),
+        )
+        runner = AutonomousResearchCampaign(agent=researcher, observer_callback=on_event)
         camp_report = runner.execute_campaign(
             campaign_goal=goal,
-            max_rounds=rounds,
+            max_rounds=scheduled_rounds,
             output_path=output,
         )
     except (ValueError, OSError) as error:

@@ -33,6 +33,15 @@ statistical mechanics, and emergent behavior.
    - Return a final JSON ScientificReport only after gathering sufficient tool evidence.
 """
 
+REPORT_JSON_SKELETON = """{
+  "research_goal": "string",
+  "hypothesis": {"statement": "string", "reasoning": "string", "expected_outcome": "string"},
+  "experiments_executed": [{"experiment_id": "string"}],
+  "synthesis": "string",
+  "conclusion": "string",
+  "suggested_next_steps": ["string"]
+}"""
+
 TOOL_LOOP_PROMPT = """Investigate this research goal using the registered tools:
 {goal}
 
@@ -41,6 +50,18 @@ call. All numerical claims in the final ScientificReport must be grounded in ret
 outputs and cite the relevant experiment_id in the finding records. Do not invent results.
 When enough evidence is available, return only valid JSON matching this schema:
 {report_schema}
+"""
+
+FINAL_SYNTHESIS_PROMPT = """Write the final scientific report for this goal:
+{goal}
+
+Verified experiment results collected by Python:
+{findings}
+
+Return only JSON with these keys:
+{draft_schema}
+Ground every claim in the verified results and mention experiment_id values where relevant.
+Do not include experiments_executed; Python will add the verified findings.
 """
 
 REFLECTION_PROMPT = """Reflect on round {round_number} of the campaign for this goal:

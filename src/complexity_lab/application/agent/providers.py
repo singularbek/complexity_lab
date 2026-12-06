@@ -28,6 +28,7 @@ class LLMProvider(Protocol):
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        json_mode: bool = False,
     ) -> ProviderStep:
         """Return one assistant turn, optionally requesting registered tool calls."""
         ...
@@ -61,11 +62,13 @@ class ExternalAPIProvider:
         model: str = "gpt-4o",
         base_url: str = "https://api.openai.com/v1",
         timeout: float = 180.0,
+        max_tokens: int | None = 2048,
     ) -> None:
         self.api_key = api_key
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.max_tokens = max_tokens
 
     def _request(
         self,
@@ -79,6 +82,8 @@ class ExternalAPIProvider:
             "messages": messages,
             "temperature": 0.2,
         }
+        if self.max_tokens is not None:
+            payload["max_tokens"] = self.max_tokens
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
         if tools:
@@ -109,9 +114,10 @@ class ExternalAPIProvider:
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        json_mode: bool = False,
     ) -> ProviderStep:
         """Execute one OpenAI-compatible chat turn with registered tools enabled."""
-        result = self._request(messages, tools=tools)
+        result = self._request(messages, tools=tools, json_mode=json_mode)
         message = result["choices"][0]["message"]
         raw_tool_calls = message.get("tool_calls", []) or []
         tool_calls = [

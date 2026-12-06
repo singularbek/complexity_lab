@@ -7,8 +7,18 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from complexity_lab.application.agent.models import ScientificReport, ToolCall
-from complexity_lab.application.agent.prompts import SYSTEM_PROMPT, TOOL_LOOP_PROMPT
+from complexity_lab.application.agent.models import (
+    ExperimentFinding,
+    FinalReportDraft,
+    ScientificReport,
+    ToolCall,
+)
+from complexity_lab.application.agent.prompts import (
+    FINAL_SYNTHESIS_PROMPT,
+    REPORT_JSON_SKELETON,
+    SYSTEM_PROMPT,
+    TOOL_LOOP_PROMPT,
+)
 from complexity_lab.application.agent.providers import LLMProvider
 from complexity_lab.application.agent.tools import ToolRegistry
 from complexity_lab.simulations.interfaces import SimulationRegistry
@@ -75,7 +85,8 @@ class ScientificAgent:
         provider: LLMProvider,
         tool_registry: ToolRegistry | None = None,
         observer_callback: Callable[[str, Any], None] | None = None,
-        max_iterations: int = 8,
+        max_iterations: int = 5,
+        tool_names: tuple[str, ...] | None = None,
     ) -> None:
         if max_iterations < 1:
             raise ValueError("max_iterations must be at least 1")
@@ -83,6 +94,12 @@ class ScientificAgent:
         self.tool_registry = tool_registry or ToolRegistry()
         self.observer = observer_callback or (lambda _event, _payload: None)
         self.max_iterations = max_iterations
+        self.tool_names = tool_names or (
+            "list_simulations",
+            "inspect_simulation",
+            "run_experiment",
+            "compare_experiments",
+        )
 
     def investigate(
         self,
@@ -92,7 +109,7 @@ class ScientificAgent:
         """Run a bounded provider/tool conversation and validate its final report."""
         self.observer("investigation_started", {"goal": research_goal})
         available_sims = SimulationRegistry.list_simulations()
-        tool_schemas = self.tool_registry.get_schemas()
+        tool_schemas = self.tool_registry.get_schemas(self.tool_names)
         self.observer("environment_discovered", {"simulations": available_sims})
 
         messages: list[dict[str, Any]] = [
@@ -101,7 +118,7 @@ class ScientificAgent:
                 "role": "user",
                 "content": TOOL_LOOP_PROMPT.format(
                     goal=research_goal,
-                    report_schema=ScientificReport.model_json_schema(),
+                    report_schema=REPORT_JSON_SKELETON,
                 ),
             },
         ]
@@ -140,6 +157,7 @@ class ScientificAgent:
             messages.append(assistant_message)
 
             if step.tool_calls:
+                turn_tool_messages: list[dict[str, Any]] = []
                 for call in step.tool_calls:
                     if call.name == "run_experiment":
                         self.observer("executing_experiment", {"name": call.name})
@@ -151,69 +169,35 @@ class ScientificAgent:
                     experiment_id = result.get("experiment_id")
                     if isinstance(experiment_id, str):
                         tool_results_by_experiment_id[experiment_id] = result
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": call.tool_call_id,
-                            "content": json.dumps(_compact_for_model(result), default=str),
-                        }
-                    )
+                    tool_message = {
+                        "role": "tool",
+                        "tool_call_id": call.tool_call_id,
+                        "content": json.dumps(_compact_for_model(result), default=str),
+                    }
+                    messages.append(tool_message)
+                    turn_tool_messages.append(tool_message)
                     self.observer(
                         "tool_call_completed",
                         {"iteration": iteration, "tool_call": call, "result": result},
                     )
                     if call.name == "run_experiment":
                         self.observer("experiment_completed", {"result": result})
+                messages = self._prune_messages(
+                    messages,
+                    tool_results_by_experiment_id,
+                    assistant_message,
+                    turn_tool_messages,
+                )
                 continue
 
             if not step.content:
                 last_validation_error = "The provider returned neither report JSON nor tool calls."
-                messages.append({"role": "user", "content": last_validation_error})
-                continue
-
-            try:
-                report = ScientificReport.model_validate_json(_extract_json(step.content))
-            except ValidationError as error:
-                last_validation_error = str(error)
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            "The final response failed ScientificReport validation. Return only "
-                            "corrected JSON matching the schema. "
-                            f"Response excerpt:\n{_bounded_excerpt(step.content)}\n"
-                            f"Validation error:\n{_bounded_excerpt(str(error))}"
-                        ),
-                    }
-                )
-                messages[-2]["content"] = _bounded_excerpt(step.content)
-                continue
-
-            try:
-                report = self._enrich_report(
-                    report.model_copy(update={"research_goal": research_goal}),
-                    tool_results_by_experiment_id,
-                )
-            except ValueError as error:
-                last_validation_error = str(error)
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            f"{error} Valid experiment_ids: "
-                            f"{sorted(tool_results_by_experiment_id)}. Return corrected JSON only."
-                        ),
-                    }
-                )
-                continue
-            self.observer("plan_formulated", {"hypothesis": report.hypothesis.statement})
-            if output_path is not None:
-                dest = Path(output_path)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_text(report.to_markdown(), encoding="utf-8")
-                self.observer("report_saved", {"path": str(dest)})
-            self.observer("investigation_completed", {"report": report})
-            return report
+            return self._synthesize_report(
+                research_goal,
+                tool_results_by_experiment_id,
+                output_path,
+                step,
+            )
 
         raise AgentRunError(
             f"Provider did not return a valid ScientificReport within {self.max_iterations} "
@@ -221,6 +205,121 @@ class ScientificAgent:
             finish_reason=last_finish_reason,
             raw_reply=last_raw_reply,
         )
+
+    @staticmethod
+    def _prune_messages(
+        messages: list[dict[str, Any]],
+        tool_results: dict[str, dict[str, Any]],
+        assistant_message: dict[str, Any],
+        tool_messages: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        summary = [
+            {
+                "experiment_id": experiment_id,
+                "status": result.get("status"),
+                "observables": _compact_for_model(result.get("observables", {})),
+            }
+            for experiment_id, result in tool_results.items()
+        ]
+        return [
+            *messages[:2],
+            {
+                "role": "user",
+                "content": "Previously verified experiment summary:\n"
+                + json.dumps(summary, default=str),
+            },
+            assistant_message,
+            *tool_messages,
+        ]
+
+    def _synthesize_report(
+        self,
+        research_goal: str,
+        tool_results: dict[str, dict[str, Any]],
+        output_path: Path | str | None,
+        last_step: Any,
+    ) -> ScientificReport:
+        if not tool_results:
+            raise AgentRunError(
+                "The provider stopped without producing any experiment tool results.",
+                finish_reason=last_step.finish_reason,
+                raw_reply=last_step.content,
+            )
+
+        findings = self._findings_from_results(tool_results)
+        final_prompt = FINAL_SYNTHESIS_PROMPT.format(
+            goal=research_goal,
+            findings=json.dumps(_compact_for_model(findings), default=str),
+            draft_schema=(
+                '{"hypothesis": {"statement": "string", "reasoning": "string", '
+                '"expected_outcome": "string"}, "synthesis": "string", '
+                '"conclusion": "string", "suggested_next_steps": ["string"]}'
+            ),
+        )
+        final_step = self.provider.step_with_tools(
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": final_prompt},
+            ],
+            tools=[],
+            json_mode=True,
+        )
+        if final_step.finish_reason == "length":
+            raise AgentRunError(
+                "Reply was cut off (finish_reason=length). Increase Ollama's context "
+                "length or shorten the prompt.",
+                finish_reason=final_step.finish_reason,
+                raw_reply=final_step.content,
+            )
+        if not final_step.content:
+            raise AgentRunError(
+                "The provider returned an empty final synthesis.",
+                finish_reason=final_step.finish_reason,
+                raw_reply=final_step.content,
+            )
+        try:
+            draft = FinalReportDraft.model_validate_json(_extract_json(final_step.content))
+        except ValidationError as error:
+            raise AgentRunError(
+                f"Final synthesis was not valid JSON: {_bounded_excerpt(str(error))}",
+                finish_reason=final_step.finish_reason,
+                raw_reply=final_step.content,
+            ) from error
+
+        report = ScientificReport(
+            research_goal=research_goal,
+            hypothesis=draft.hypothesis,
+            experiments_executed=findings,
+            synthesis=draft.synthesis,
+            conclusion=draft.conclusion,
+            suggested_next_steps=draft.suggested_next_steps,
+        )
+        self.observer("plan_formulated", {"hypothesis": report.hypothesis.statement})
+        if output_path is not None:
+            dest = Path(output_path)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(report.to_markdown(), encoding="utf-8")
+            self.observer("report_saved", {"path": str(dest)})
+        self.observer("investigation_completed", {"report": report})
+        return report
+
+    @staticmethod
+    def _findings_from_results(
+        tool_results: dict[str, dict[str, Any]],
+    ) -> list[ExperimentFinding]:
+        findings: list[ExperimentFinding] = []
+        for experiment_id, result in tool_results.items():
+            findings.append(
+                ExperimentFinding(
+                    experiment_name=str(result.get("experiment_name", experiment_id)),
+                    experiment_id=experiment_id,
+                    status=str(result.get("status", "FAILED")),
+                    key_metrics=dict(result.get("observables", {})),
+                    interpretation="Metrics returned by the deterministic experiment tool.",
+                    parameters=dict(result.get("parameters", {})),
+                )
+            )
+        return findings
 
     @staticmethod
     def _enrich_report(
