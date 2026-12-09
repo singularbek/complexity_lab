@@ -3,12 +3,15 @@
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from complexity_lab.analysis.metrics import compute_damage_spreading
-from complexity_lab.application.experiment_service import ExperimentService
+from complexity_lab.application.experiment_service import (
+    ExperimentRunStore,
+    ExperimentService,
+)
 from complexity_lab.domain.value_objects import SimulationType
 from complexity_lab.simulations.cellular_automaton import (
     PATTERNS,
@@ -188,6 +191,7 @@ class RunExperimentTool(BaseTool):
 
     def __init__(self, service: ExperimentService | None = None) -> None:
         self._service = service or ExperimentService()
+        self.run_store = self._service.run_store
 
     def execute(
         self,
@@ -213,14 +217,16 @@ class RunExperimentTool(BaseTool):
         )
 
         if experiment.status != "COMPLETED" or experiment.result is None:
-            return {
+            failure_payload: dict[str, Any] = {
                 "experiment_id": experiment.experiment_id,
                 "status": experiment.status.value,
                 "error": experiment.error_message,
             }
+            self.run_store.register(failure_payload)
+            return failure_payload
 
         res = experiment.result
-        return {
+        payload: dict[str, Any] = {
             "experiment_id": experiment.experiment_id,
             "status": experiment.status.value,
             "parameters": parameters or {},
@@ -239,6 +245,8 @@ class RunExperimentTool(BaseTool):
                 for key, series in res.time_series.items()
             },
         }
+        self.run_store.register(payload)
+        return payload
 
 
 # ---------------------------------------------------------------------------
@@ -247,12 +255,26 @@ class RunExperimentTool(BaseTool):
 
 
 class CompareExperimentsInput(BaseModel):
-    experiments: list[RunExperimentInput] = Field(
-        ...,
-        min_length=2,
+    experiment_ids: list[str] | None = Field(
+        default=None,
         max_length=10,
-        description="List of experiment specifications to run and contrast",
+        description="Previously executed experiment IDs to compare without rerunning",
     )
+    experiments: list[RunExperimentInput] | None = Field(
+        default=None,
+        max_length=10,
+        description="Inline experiment specifications to execute and compare",
+    )
+
+    @model_validator(mode="after")
+    def validate_inputs(self) -> Self:
+        id_count = len(self.experiment_ids or [])
+        inline_count = len(self.experiments or [])
+        if id_count + inline_count < 1:
+            raise ValueError("provide at least one experiment_id or inline experiment")
+        if id_count + inline_count > 10:
+            raise ValueError("comparison supports at most 10 total experiments")
+        return self
 
 
 class CompareExperimentsTool(BaseTool):
@@ -260,24 +282,44 @@ class CompareExperimentsTool(BaseTool):
 
     name = "compare_experiments"
     description = (
-        "Run two or more parameter variations of an experiment and produce "
+        "Compare one or more stored or inline experiments and produce "
         "a side-by-side comparative table of empirical metrics."
     )
     args_schema = CompareExperimentsInput
 
     def __init__(self, service: ExperimentService | None = None) -> None:
         self._runner = RunExperimentTool(service=service)
+        self._store = self._runner.run_store
 
     def execute(
         self,
+        experiment_ids: list[str] | None = None,
         experiments: list[dict[str, Any]] | None = None,
         **_kwargs: Any,
     ) -> dict[str, Any]:
-        exp_list = experiments or []
         results: list[dict[str, Any]] = []
-        for idx, exp_spec in enumerate(exp_list):
-            res = self._runner.execute(**exp_spec)
-            results.append({"index": idx, "spec": exp_spec, "result": res})
+        missing_ids: list[str] = []
+        for experiment_id in experiment_ids or []:
+            record = self._store.get(experiment_id)
+            if record is None:
+                missing_ids.append(experiment_id)
+                continue
+            results.append(
+                {"index": len(results), "spec": record.config, "result": record.raw_result}
+            )
+
+        for exp_spec in experiments or []:
+            result = self._runner.execute(**exp_spec)
+            results.append({"index": len(results), "spec": exp_spec, "result": result})
+
+        if missing_ids:
+            return {
+                "error": (
+                    "Unknown experiment_ids; execute them first or provide inline experiments."
+                ),
+                "missing_experiment_ids": missing_ids,
+                "available_experiment_ids": sorted(self._store.payloads()),
+            }
 
         comparison_table: list[dict[str, Any]] = []
         for r in results:
@@ -286,20 +328,50 @@ class CompareExperimentsTool(BaseTool):
             comparison_table.append(
                 {
                     "experiment_id": res_dict.get("experiment_id"),
-                    "rule": r["spec"].get("parameters", {}).get("rule", "default"),
-                    "boundary": r["spec"].get("parameters", {}).get("boundary", "periodic"),
-                    "mean_density": obs.get("mean_density"),
-                    "final_entropy": obs.get("final_entropy"),
-                    "is_periodic": obs.get("is_periodic"),
-                    "period": obs.get("period"),
-                    "mean_activity": obs.get("mean_activity"),
-                    "is_extinct": obs.get("is_extinct"),
+                    "parameters": dict(
+                        r["result"].get("parameters", r["spec"].get("parameters", {}))
+                    ),
+                    "observables": obs,
                 }
             )
 
+        baseline = comparison_table[0]["observables"] if comparison_table else {}
+        for row in comparison_table:
+            row["deltas_from_first"] = {
+                key: value - baseline[key]
+                for key, value in row["observables"].items()
+                if key in baseline
+                and isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and isinstance(baseline[key], (int, float))
+                and not isinstance(baseline[key], bool)
+            }
+
+        numeric_values: dict[str, list[float]] = {}
+        for row in comparison_table:
+            for key, value in row["observables"].items():
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    numeric_values.setdefault(key, []).append(float(value))
+        summary = {
+            "sample_size": len(comparison_table),
+            "metrics": {
+                key: {
+                    "n": len(values),
+                    "mean": sum(values) / len(values),
+                    "min": min(values),
+                    "max": max(values),
+                    "spread": max(values) - min(values),
+                }
+                for key, values in numeric_values.items()
+                if values
+            },
+        }
+
         return {
             "experiments_run": len(results),
+            "sample_size": len(results),
             "comparison": comparison_table,
+            "summary": summary,
             "raw_results": results,
         }
 
@@ -705,6 +777,11 @@ class ToolRegistry:
         self._service = service or ExperimentService()
         self._tools: dict[str, BaseTool] = {}
         self._register_default_tools()
+
+    @property
+    def run_store(self) -> ExperimentRunStore:
+        """Return the shared experiment registry used by execution tools."""
+        return self._service.run_store
 
     def _register_default_tools(self) -> None:
         self.register(ListSimulationsTool())

@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
@@ -15,6 +16,8 @@ from complexity_lab.application.agent.models import (
 from complexity_lab.application.agent.orchestrator import ScientificAgent
 from complexity_lab.application.agent.providers import LLMProvider
 from complexity_lab.application.agent.tools import ToolRegistry
+from complexity_lab.application.experiment_service import ExperimentService
+from complexity_lab.infrastructure.telemetry import NullTelemetrySink, TelemetryRun, TelemetrySink
 
 
 class CampaignRound(BaseModel):
@@ -115,13 +118,17 @@ class AutonomousResearchCampaign:
         provider: LLMProvider | None = None,
         tool_registry: ToolRegistry | None = None,
         observer_callback: Callable[[str, Any], None] | None = None,
+        telemetry_sink: TelemetrySink | None = None,
     ) -> None:
         if agent is None and provider is None:
             raise ValueError(
                 "AutonomousResearchCampaign requires either 'agent' or 'provider' to be set."
             )
-        self.tool_registry = tool_registry or ToolRegistry()
         self.observer = observer_callback or (lambda _event, _payload: None)
+        self.telemetry_sink = telemetry_sink or NullTelemetrySink()
+        self.tool_registry = tool_registry or ToolRegistry(
+            service=ExperimentService(telemetry_sink=self.telemetry_sink)
+        )
         if agent is None:
             if provider is None:
                 raise ValueError(
@@ -131,6 +138,7 @@ class AutonomousResearchCampaign:
                 provider=provider,
                 tool_registry=self.tool_registry,
                 observer_callback=self.observer,
+                telemetry_sink=self.telemetry_sink,
             )
         self.agent = agent
         self.provider = provider or agent.provider
@@ -141,6 +149,29 @@ class AutonomousResearchCampaign:
         max_rounds: int = 2,
         output_path: Path | str | None = None,
         artifacts_dir: Path | str = "artifacts",
+    ) -> ResearchCampaignReport:
+        campaign_id = f"campaign_{uuid4().hex[:8]}"
+        with self.telemetry_sink.start_run(
+            "research_campaign",
+            {"campaign_id": campaign_id},
+        ) as telemetry_run:
+            return self._execute_campaign(
+                campaign_goal=campaign_goal,
+                max_rounds=max_rounds,
+                output_path=output_path,
+                artifacts_dir=artifacts_dir,
+                campaign_id=campaign_id,
+                telemetry_run=telemetry_run,
+            )
+
+    def _execute_campaign(
+        self,
+        campaign_goal: str,
+        max_rounds: int,
+        output_path: Path | str | None,
+        artifacts_dir: Path | str,
+        campaign_id: str,
+        telemetry_run: TelemetryRun,
     ) -> ResearchCampaignReport:
         """Run an autonomous multi-round research campaign with reflection and refinement."""
         art_dir = Path(artifacts_dir)
@@ -157,12 +188,35 @@ class AutonomousResearchCampaign:
 
             # Execute standard investigation for current round
             round_report_path = art_dir / f"round_{round_idx}_report.md"
-            report = self.agent.investigate(
-                research_goal=current_subgoal,
-                output_path=round_report_path,
-            )
+            with self.telemetry_sink.start_span(
+                "campaign.round",
+                attributes={
+                    "campaign_id": campaign_id,
+                    "round_number": round_idx,
+                },
+                inputs={"subgoal": current_subgoal},
+            ) as round_span:
+                report = self.agent.investigate(
+                    research_goal=current_subgoal,
+                    output_path=round_report_path,
+                    telemetry_context={
+                        "campaign_id": campaign_id,
+                        "round_number": round_idx,
+                    },
+                )
+                round_span.set_outputs({
+                    "experiment_count": len(report.experiments_executed),
+                    "experiment_ids": [
+                        finding.experiment_id for finding in report.experiments_executed
+                    ],
+                })
 
             summary = self._summarize_findings(report.experiments_executed)
+            telemetry_run.set_tags({"campaign_id": campaign_id, "round_number": str(round_idx)})
+            for key, value in summary.get("averages", {}).items():
+                telemetry_run.log_metric(f"round_{round_idx}_{key}", float(value))
+            if round_report_path.is_file():
+                telemetry_run.log_artifact(round_report_path)
             reflection = self.provider.reflect_round(
                 goal=campaign_goal,
                 round_number=round_idx,
@@ -172,6 +226,8 @@ class AutonomousResearchCampaign:
             )
 
             self._render_round_plot(report, art_dir, round_idx, visual_artifacts)
+            if visual_artifacts:
+                telemetry_run.log_artifact(visual_artifacts[-1])
 
             campaign_round = CampaignRound(
                 round_number=round_idx,
@@ -220,6 +276,7 @@ class AutonomousResearchCampaign:
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(campaign_report.to_markdown(), encoding="utf-8")
             self.observer("campaign_report_saved", {"path": str(dest)})
+            telemetry_run.log_artifact(dest)
 
         self.observer("campaign_completed", {"report": campaign_report})
         return campaign_report

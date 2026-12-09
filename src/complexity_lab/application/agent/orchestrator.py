@@ -21,6 +21,7 @@ from complexity_lab.application.agent.prompts import (
 )
 from complexity_lab.application.agent.providers import LLMProvider
 from complexity_lab.application.agent.tools import ToolRegistry
+from complexity_lab.infrastructure.telemetry import NullTelemetrySink, TelemetryRun, TelemetrySink
 from complexity_lab.simulations.interfaces import SimulationRegistry
 
 
@@ -87,12 +88,14 @@ class ScientificAgent:
         observer_callback: Callable[[str, Any], None] | None = None,
         max_iterations: int = 5,
         tool_names: tuple[str, ...] | None = None,
+        telemetry_sink: TelemetrySink | None = None,
     ) -> None:
         if max_iterations < 1:
             raise ValueError("max_iterations must be at least 1")
         self.provider = provider
         self.tool_registry = tool_registry or ToolRegistry()
         self.observer = observer_callback or (lambda _event, _payload: None)
+        self.telemetry_sink = telemetry_sink or NullTelemetrySink()
         self.max_iterations = max_iterations
         self.tool_names = tool_names or (
             "list_simulations",
@@ -105,6 +108,36 @@ class ScientificAgent:
         self,
         research_goal: str,
         output_path: Path | str | None = None,
+        telemetry_context: dict[str, str | int] | None = None,
+    ) -> ScientificReport:
+        tags = {key: str(value) for key, value in (telemetry_context or {}).items()}
+        with (
+            self.telemetry_sink.start_run("agent_investigation", tags) as telemetry_run,
+            self.telemetry_sink.start_span(
+                "agent.investigate",
+                attributes=tags,
+                inputs={"research_goal": research_goal},
+            ) as agent_span,
+        ):
+            report = self._investigate(
+                research_goal=research_goal,
+                output_path=output_path,
+                telemetry_run=telemetry_run,
+            )
+            agent_span.set_outputs({"experiment_count": len(report.experiments_executed)})
+            if output_path is not None and Path(output_path).is_file():
+                telemetry_run.log_artifact(output_path)
+            for artifact in report.artifacts:
+                telemetry_run.log_artifact(artifact)
+            for finding in report.experiments_executed:
+                telemetry_run.set_tags({"experiment_id": finding.experiment_id})
+            return report
+
+    def _investigate(
+        self,
+        research_goal: str,
+        output_path: Path | str | None,
+        telemetry_run: TelemetryRun,
     ) -> ScientificReport:
         """Run a bounded provider/tool conversation and validate its final report."""
         self.observer("investigation_started", {"goal": research_goal})
@@ -165,10 +198,21 @@ class ScientificAgent:
                         "tool_call_started",
                         {"iteration": iteration, "tool_call": call},
                     )
-                    result = self._execute_tool_call(call)
+                    with self.telemetry_sink.start_span(
+                        f"tool.{call.name}",
+                        attributes={"iteration": iteration, "tool_call_id": call.tool_call_id},
+                        inputs={"arguments": call.arguments},
+                    ) as tool_span:
+                        result = self._execute_tool_call(call)
+                        tool_span.set_outputs(result)
+                    self._index_tool_results(result, tool_results_by_experiment_id)
+                    tool_results_by_experiment_id.update(self.tool_registry.run_store.payloads())
                     experiment_id = result.get("experiment_id")
                     if isinstance(experiment_id, str):
-                        tool_results_by_experiment_id[experiment_id] = result
+                        telemetry_run.set_tags({"experiment_id": experiment_id})
+                    for key, value in result.get("observables", {}).items():
+                        if isinstance(value, (int, float)) and not isinstance(value, bool):
+                            telemetry_run.log_metric(key, float(value))
                     tool_message = {
                         "role": "tool",
                         "tool_call_id": call.tool_call_id,
@@ -302,6 +346,22 @@ class ScientificAgent:
             self.observer("report_saved", {"path": str(dest)})
         self.observer("investigation_completed", {"report": report})
         return report
+
+    @staticmethod
+    def _index_tool_results(
+        payload: Any,
+        results: dict[str, dict[str, Any]],
+    ) -> None:
+        """Index direct and nested experiment payloads returned by batch tools."""
+        if isinstance(payload, dict):
+            experiment_id = payload.get("experiment_id")
+            if isinstance(experiment_id, str):
+                results[experiment_id] = payload
+            for value in payload.values():
+                ScientificAgent._index_tool_results(value, results)
+        elif isinstance(payload, list):
+            for value in payload:
+                ScientificAgent._index_tool_results(value, results)
 
     @staticmethod
     def _findings_from_results(

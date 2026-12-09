@@ -23,6 +23,8 @@ statistical mechanics, and emergent behavior.
 3. EXECUTE VIA TOOLS ITERATIVELY:
    - Invoke registered tools (run_experiment, compare_experiments, inspect_simulation).
    - Inspect each returned tool result before deciding the next tool call.
+   - Use compare_experiments with stored experiment_ids when comparing runs already executed;
+     use inline experiments only for new runs.
    - Use experiment_id values to identify every empirical claim.
    - If a tool returns an error, revise the arguments or explain the limitation.
 
@@ -30,7 +32,8 @@ statistical mechanics, and emergent behavior.
    - Discuss whether the empirical observations support or refute the hypothesis.
    - Ground conclusions strictly in numerical evidence.
    - Propose logical follow-up investigations.
-   - Return a final JSON ScientificReport only after gathering sufficient tool evidence.
+   - Stop requesting tools after gathering sufficient evidence; Python will synthesize the
+     final report from the verified run registry.
 """
 
 REPORT_JSON_SKELETON = """{
@@ -48,7 +51,8 @@ TOOL_LOOP_PROMPT = """Investigate this research goal using the registered tools:
 You may call tools over multiple turns. Inspect every tool result before choosing the next
 call. All numerical claims in the final ScientificReport must be grounded in returned tool
 outputs and cite the relevant experiment_id in the finding records. Do not invent results.
-When enough evidence is available, return only valid JSON matching this schema:
+When enough evidence is available, stop requesting tools. Python will synthesize the final
+report from the verified experiment registry. Do not invent experiment IDs:
 {report_schema}
 """
 

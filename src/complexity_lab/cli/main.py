@@ -16,9 +16,15 @@ from complexity_lab.application.agent import (
     AutonomousResearchCampaign,
     ExternalAPIProvider,
     ScientificAgent,
+    ToolRegistry,
 )
 from complexity_lab.application.experiment_service import ExperimentService
 from complexity_lab.domain.value_objects import SimulationType
+from complexity_lab.infrastructure.telemetry import (
+    MlflowTelemetryAdapter,
+    NullTelemetrySink,
+    TelemetrySink,
+)
 
 app = typer.Typer(
     name="scientific-lab",
@@ -74,6 +80,24 @@ def _create_provider(
             if max_tokens is not None
             else int(os.environ.get("LLM_MAX_TOKENS", "2048"))
         ),
+    )
+
+
+def _create_telemetry_sink(enabled: bool | None) -> TelemetrySink:
+    """Resolve telemetry configuration and isolate optional MLflow setup."""
+    configured = os.environ.get("COMPLEXITY_LAB_TELEMETRY")
+    if enabled is None and configured is not None:
+        enabled = configured.strip().lower() in {"1", "true", "yes", "on"}
+    if enabled is None:
+        enabled = bool(
+            os.environ.get("MLFLOW_TRACKING_URI")
+            or os.environ.get("MLFLOW_EXPERIMENT_NAME")
+        )
+    if not enabled:
+        return NullTelemetrySink()
+    return MlflowTelemetryAdapter(
+        tracking_uri=os.environ.get("MLFLOW_TRACKING_URI", "sqlite:///mlflow.db"),
+        experiment_name=os.environ.get("MLFLOW_EXPERIMENT_NAME", "complexity_lab"),
     )
 
 
@@ -173,9 +197,13 @@ def simulate(
         Path | None,
         typer.Option("--plot", help="Optional path to save dynamics plot figure"),
     ] = None,
+    telemetry: Annotated[
+        bool | None,
+        typer.Option("--telemetry/--no-telemetry", help="Enable MLflow telemetry"),
+    ] = None,
 ) -> None:
     """Run a deterministic simulation and print computed observables."""
-    service = ExperimentService()
+    service = ExperimentService(telemetry_sink=_create_telemetry_sink(telemetry))
     console.print(
         f"[bold green]Running simulation:[/bold green] Rule={rule}, Size={rows}x{cols}, Seed={seed}"
     )
@@ -270,6 +298,10 @@ def agent(
             help="Maximum agent tool turns; defaults to AGENT_MAX_ITERATIONS or 5",
         ),
     ] = None,
+    telemetry: Annotated[
+        bool | None,
+        typer.Option("--telemetry/--no-telemetry", help="Enable MLflow telemetry"),
+    ] = None,
 ) -> None:
     """Launch the Autonomous Scientific Agent to investigate a research goal."""
     console.print(
@@ -303,6 +335,10 @@ def agent(
             console.print(f"[bold green]Report saved to:[/bold green] [cyan]{path}[/cyan]")
 
     try:
+        telemetry_sink = _create_telemetry_sink(telemetry)
+        tool_registry = ToolRegistry(
+            service=ExperimentService(telemetry_sink=telemetry_sink)
+        )
         researcher = ScientificAgent(
             provider=_create_provider(
                 model=model,
@@ -314,6 +350,8 @@ def agent(
             max_iterations=max_iterations
             if max_iterations is not None
             else int(os.environ.get("AGENT_MAX_ITERATIONS", "5")),
+            tool_registry=tool_registry,
+            telemetry_sink=telemetry_sink,
         )
         report = researcher.investigate(research_goal=goal, output_path=output)
     except (ValueError, OSError) as error:
@@ -385,6 +423,10 @@ def campaign(
             help="Maximum agent tool turns per round; defaults to AGENT_MAX_ITERATIONS or 5",
         ),
     ] = None,
+    telemetry: Annotated[
+        bool | None,
+        typer.Option("--telemetry/--no-telemetry", help="Enable MLflow telemetry"),
+    ] = None,
 ) -> None:
     """Launch an Autonomous Multi-Round Research Campaign with reflective hypothesis refinement."""
     scheduled_rounds = rounds if rounds is not None else int(os.environ.get("CAMPAIGN_ROUNDS", "2"))
@@ -422,20 +464,30 @@ def campaign(
             )
 
     try:
+        telemetry_sink = _create_telemetry_sink(telemetry)
         provider = _create_provider(
             model=model,
             base_url=base_url,
             timeout=timeout,
             max_tokens=max_tokens,
         )
+        tool_registry = ToolRegistry(
+            service=ExperimentService(telemetry_sink=telemetry_sink)
+        )
         researcher = ScientificAgent(
             provider=provider,
             observer_callback=on_event,
+            tool_registry=tool_registry,
+            telemetry_sink=telemetry_sink,
             max_iterations=max_iterations
             if max_iterations is not None
             else int(os.environ.get("AGENT_MAX_ITERATIONS", "5")),
         )
-        runner = AutonomousResearchCampaign(agent=researcher, observer_callback=on_event)
+        runner = AutonomousResearchCampaign(
+            agent=researcher,
+            observer_callback=on_event,
+            telemetry_sink=telemetry_sink,
+        )
         camp_report = runner.execute_campaign(
             campaign_goal=goal,
             max_rounds=scheduled_rounds,

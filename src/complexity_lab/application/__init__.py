@@ -7,10 +7,16 @@ from complexity_lab.application.agent import (
     ScientificReport,
     ToolRegistry,
 )
-from complexity_lab.application.experiment_service import ExperimentService
+from complexity_lab.application.experiment_service import (
+    ExperimentRunRecord,
+    ExperimentRunStore,
+    ExperimentService,
+)
 
 __all__ = [
     "ExperimentService",
+    "ExperimentRunRecord",
+    "ExperimentRunStore",
     "ExternalAPIProvider",
     "Hypothesis",
     "ScientificAgent",

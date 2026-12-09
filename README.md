@@ -257,6 +257,24 @@ scientific-lab agent --model gemma4:e4b --base-url http://localhost:11434/v1 --t
 scientific-lab campaign --rounds 3 --max-iterations 5
 ```
 
+### MLflow telemetry
+
+Install the optional adapter with `pip install -e '.[telemetry]'`. Telemetry is
+disabled by default unless `COMPLEXITY_LAB_TELEMETRY=true` or an MLflow setting is
+present. Enable or disable it per command with `--telemetry` or `--no-telemetry`.
+The adapter defaults to a local SQLite tracking store and experiment:
+
+```bash
+export COMPLEXITY_LAB_TELEMETRY=true
+export MLFLOW_TRACKING_URI=sqlite:///mlflow.db
+export MLFLOW_EXPERIMENT_NAME=complexity_lab
+scientific-lab agent --telemetry
+```
+
+Telemetry is best-effort: missing MLflow installations, unavailable tracking
+servers, and logging failures emit warnings and never stop experiments or agent
+campaigns.
+
 `provider` is required. Observer events include `tool_call_started`, `tool_call_completed`, `executing_experiment`, `experiment_completed`, `plan_formulated`, `report_saved`, and `investigation_completed`.
 
 ### Multi-round campaigns (`agent/campaign.py`)
